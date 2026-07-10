@@ -15,6 +15,7 @@ export const RecorderPanel: Component = () => {
   const isIdle = () => store.state().status === "idle";
   const isRecording = () => store.state().status === "recording";
   const isPaused = () => store.state().status === "paused";
+  const isEncoding = () => store.state().status === "encoding";
 
   async function pickOutputDir() {
     const selected = await open({
@@ -142,6 +143,10 @@ export const RecorderPanel: Component = () => {
           >
             &#9632;
           </button>
+        </Show>
+
+        <Show when={isEncoding()}>
+          <div class="encoding-indicator">Encoding video...</div>
         </Show>
       </div>
     </div>

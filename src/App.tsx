@@ -19,7 +19,7 @@ const App: Component = () => {
       </main>
 
       <footer class="app-footer">
-        <span class="shortcut-hint">Ctrl+Shift+R to toggle recording</span>
+        <span class="shortcut-hint">Ctrl+Shift+R stop &middot; Ctrl+Shift+P pause</span>
       </footer>
     </div>
   );

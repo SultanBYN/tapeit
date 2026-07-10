@@ -2,6 +2,7 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, Stream, StreamConfig};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 /// Collected audio data ready for encoding.
 pub struct AudioData {
@@ -18,19 +19,25 @@ impl AudioData {
 
 /// Handle to a running audio capture session.
 /// Audio streams run on a dedicated thread (since cpal Stream is !Send).
-/// Samples accumulate in a shared buffer accessible via `shared_samples()`.
+/// System and mic audio use **separate buffers** to avoid interleaved chunks.
 pub struct AudioHandle {
-    samples: Arc<Mutex<Vec<f32>>>,
+    system_samples: Option<Arc<Mutex<Vec<f32>>>>,
+    mic_samples: Option<Arc<Mutex<Vec<f32>>>>,
     sample_rate: u32,
     channels: u16,
     /// Signals the audio thread to stop
     stop_flag: Arc<AtomicBool>,
+    /// When audio capture started (for sync with video)
+    start_instant: Instant,
 }
 
 impl AudioHandle {
-    /// Returns a clone of the shared samples buffer for the capture thread.
-    pub fn shared_samples(&self) -> Arc<Mutex<Vec<f32>>> {
-        Arc::clone(&self.samples)
+    pub fn system_samples(&self) -> Option<Arc<Mutex<Vec<f32>>>> {
+        self.system_samples.as_ref().map(Arc::clone)
+    }
+
+    pub fn mic_samples(&self) -> Option<Arc<Mutex<Vec<f32>>>> {
+        self.mic_samples.as_ref().map(Arc::clone)
     }
 
     pub fn sample_rate(&self) -> u32 {
@@ -41,10 +48,39 @@ impl AudioHandle {
         self.channels
     }
 
+    pub fn start_instant(&self) -> Instant {
+        self.start_instant
+    }
+
     /// Signal the audio thread to stop. Streams will be dropped on their thread.
     pub fn stop(&self) {
         self.stop_flag.store(true, Ordering::Relaxed);
     }
+}
+
+/// Mix two audio buffers by summing corresponding samples.
+/// If lengths differ, the shorter buffer is zero-padded.
+/// Optionally trims `trim_samples` from the start (for audio/video sync).
+pub fn mix_and_trim(
+    system: &[f32],
+    mic: &[f32],
+    trim_samples: usize,
+) -> Vec<f32> {
+    let max_len = system.len().max(mic.len());
+    if max_len == 0 {
+        return Vec::new();
+    }
+
+    let start = trim_samples.min(max_len);
+    let mut mixed = Vec::with_capacity(max_len - start);
+
+    for i in start..max_len {
+        let s = if i < system.len() { system[i] } else { 0.0 };
+        let m = if i < mic.len() { mic[i] } else { 0.0 };
+        mixed.push((s + m).clamp(-1.0, 1.0));
+    }
+
+    mixed
 }
 
 // AudioHandle only contains Arc types and atomics — all Send+Sync
@@ -57,7 +93,8 @@ pub fn start_audio_capture(
     record_system: bool,
     is_paused: Arc<AtomicBool>,
 ) -> Result<AudioHandle, String> {
-    let samples: Arc<Mutex<Vec<f32>>> = Arc::new(Mutex::new(Vec::new()));
+    let system_samples: Arc<Mutex<Vec<f32>>> = Arc::new(Mutex::new(Vec::new()));
+    let mic_samples: Arc<Mutex<Vec<f32>>> = Arc::new(Mutex::new(Vec::new()));
     let stop_flag = Arc::new(AtomicBool::new(false));
 
     // We need to probe the audio config before spawning the thread
@@ -65,9 +102,15 @@ pub fn start_audio_capture(
     let host = cpal::default_host();
     let (sample_rate, channels) = probe_audio_config(&host, record_system)?;
 
-    let samples_clone = Arc::clone(&samples);
+    let sys_clone = Arc::clone(&system_samples);
+    let mic_clone = Arc::clone(&mic_samples);
     let stop_clone = Arc::clone(&stop_flag);
     let is_paused_clone = Arc::clone(&is_paused);
+    let sys_for_log = Arc::clone(&system_samples);
+    let mic_for_log = Arc::clone(&mic_samples);
+
+    let record_mic_flag = record_mic;
+    let record_system_flag = record_system;
 
     std::thread::Builder::new()
         .name("tapeit-audio".into())
@@ -75,29 +118,36 @@ pub fn start_audio_capture(
             let host = cpal::default_host();
             let mut streams: Vec<Stream> = Vec::new();
 
-            if record_system {
-                match build_system_audio_stream(&host, &samples_clone, &is_paused_clone) {
+            if record_system_flag {
+                match build_system_audio_stream(&host, &sys_clone, &is_paused_clone) {
                     Ok(stream) => {
                         streams.push(stream);
                         log::info!("System audio capture started");
                     }
-                    Err(e) => log::warn!("System audio failed: {}", e),
+                    Err(e) => log::error!("System audio capture FAILED: {}", e),
                 }
             }
 
-            if record_mic {
-                match build_mic_stream(&host, &samples_clone, &is_paused_clone) {
+            if record_mic_flag {
+                match build_mic_stream(&host, &mic_clone, &is_paused_clone) {
                     Ok(stream) => {
                         streams.push(stream);
                         log::info!("Microphone capture started");
                     }
-                    Err(e) => log::warn!("Microphone failed: {}", e),
+                    Err(e) => log::error!("Microphone capture FAILED: {}", e),
                 }
             }
 
-            // Wait for stop signal
+            // Log sample count periodically to confirm audio is flowing
+            let mut log_counter = 0u32;
             while !stop_clone.load(Ordering::Relaxed) {
                 std::thread::sleep(std::time::Duration::from_millis(50));
+                log_counter += 1;
+                if log_counter % 40 == 0 {
+                    let sys_count = sys_for_log.lock().unwrap().len();
+                    let mic_count = mic_for_log.lock().unwrap().len();
+                    log::info!("Audio samples - system: {}, mic: {}", sys_count, mic_count);
+                }
             }
 
             // Streams dropped here, stopping capture
@@ -106,11 +156,15 @@ pub fn start_audio_capture(
         })
         .map_err(|e| format!("Failed to spawn audio thread: {}", e))?;
 
+    let start_instant = Instant::now();
+
     Ok(AudioHandle {
-        samples,
+        system_samples: if record_system { Some(system_samples) } else { None },
+        mic_samples: if record_mic { Some(mic_samples) } else { None },
         sample_rate,
         channels,
         stop_flag,
+        start_instant,
     })
 }
 

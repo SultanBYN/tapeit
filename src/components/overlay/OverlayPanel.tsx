@@ -1,16 +1,25 @@
 import { Component, Show, createSignal, onCleanup, onMount } from "solid-js";
 import { invoke } from "@tauri-apps/api/core";
-import { emit } from "@tauri-apps/api/event";
+import { emit, listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 
 export const OverlayPanel: Component = () => {
   const [seconds, setSeconds] = createSignal(0);
   const [isPaused, setIsPaused] = createSignal(false);
   const [isStopping, setIsStopping] = createSignal(false);
+  const [error, setError] = createSignal<string | null>(null);
   let timerInterval: ReturnType<typeof setInterval> | null = null;
 
   onMount(() => {
     startTimer();
+
+    // Listen for shortcut-triggered pause/resume so overlay UI stays in sync
+    listen("recording-paused", () => {
+      setIsPaused(true);
+    });
+    listen("recording-resumed", () => {
+      setIsPaused(false);
+    });
   });
 
   onCleanup(() => {
@@ -42,12 +51,17 @@ export const OverlayPanel: Component = () => {
   }
 
   async function handlePauseResume() {
-    if (isPaused()) {
-      await invoke("resume_recording");
-      setIsPaused(false);
-    } else {
-      await invoke("pause_recording");
-      setIsPaused(true);
+    try {
+      if (isPaused()) {
+        await invoke("resume_recording");
+        setIsPaused(false);
+      } else {
+        await invoke("pause_recording");
+        setIsPaused(true);
+      }
+    } catch (err) {
+      console.error("Pause/resume failed:", err);
+      setError(String(err));
     }
   }
 
@@ -58,41 +72,50 @@ export const OverlayPanel: Component = () => {
 
     try {
       await invoke("stop_recording");
-      // Notify main window so it resets its store state
-      await emit("recording-stopped");
-      await invoke("hide_overlay");
-      await invoke("restore_main");
     } catch (err) {
       console.error("Stop recording failed:", err);
-      // Still try to clean up UI even if stop_recording failed
-      try {
-        await emit("recording-stopped");
-        await invoke("hide_overlay");
-        await invoke("restore_main");
-      } catch { /* best effort */ }
+      setError(String(err));
+    }
+
+    // Always clean up UI even if stop_recording errored.
+    // IMPORTANT: restore_main MUST run before hide_overlay, because
+    // hide_overlay closes this window and destroys the JS context —
+    // any invoke() after it would never execute.
+    try {
+      await emit("recording-stopped");
+      await invoke("restore_main");
+    } catch {
+      /* best effort */
+    }
+    // This is the last call — closing this window kills our JS context.
+    try {
+      await invoke("hide_overlay");
+    } catch {
+      /* window is closing, errors expected */
     }
   }
 
-  async function handleDragStart(e: MouseEvent) {
-    // Use Tauri's built-in window drag
-    await getCurrentWindow().startDragging();
+  function handleDrag() {
+    getCurrentWindow().startDragging();
   }
 
   return (
-    <div class="overlay" onMouseDown={handleDragStart}>
-      {/* Recording indicator dot */}
-      <div class={`overlay-dot ${isPaused() ? "paused" : ""}`} />
+    <div class="overlay">
+      {/* Drag region: ONLY the dot + timer area — NOT the buttons */}
+      <div class="overlay-drag-region" onMouseDown={handleDrag}>
+        {/* Recording indicator dot */}
+        <div class={`overlay-dot ${isPaused() ? "paused" : ""}`} />
 
-      {/* Timer */}
-      <span class="overlay-timer">{formatTime(seconds())}</span>
+        {/* Timer */}
+        <span class="overlay-timer">{formatTime(seconds())}</span>
+      </div>
 
-      {/* Controls */}
-      <div
-        class="overlay-controls"
-        onMouseDown={(e) => e.stopPropagation()}
-      >
+      {/* Controls — completely outside the drag region */}
+      <div class="overlay-controls">
         <button
           class="overlay-btn overlay-btn-pause"
+          type="button"
+          onMouseDown={(e) => e.stopPropagation()}
           onClick={handlePauseResume}
           title={isPaused() ? "Resume" : "Pause"}
           disabled={isStopping()}
@@ -104,6 +127,8 @@ export const OverlayPanel: Component = () => {
 
         <button
           class="overlay-btn overlay-btn-stop"
+          type="button"
+          onMouseDown={(e) => e.stopPropagation()}
           onClick={handleStop}
           title="Stop Recording"
           disabled={isStopping()}
@@ -111,6 +136,11 @@ export const OverlayPanel: Component = () => {
           <StopIcon />
         </button>
       </div>
+
+      {/* Show IPC errors on screen for debugging */}
+      <Show when={error()}>
+        <div class="overlay-error">{error()}</div>
+      </Show>
     </div>
   );
 };

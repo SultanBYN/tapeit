@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::mpsc;
 use tauri::{AppHandle, Emitter};
 
-use crate::audio::{AudioData, AudioHandle, start_audio_capture};
+use crate::audio::{AudioData, AudioHandle, mix_and_trim, start_audio_capture};
 use crate::encoder::{StreamingEncoder, VideoEncoder};
 
 /// Wrapper to send scap Options across threads.
@@ -83,20 +83,24 @@ impl ScreenRecorder {
 
         // Start audio capture on a dedicated thread if requested
         let wants_audio = record_mic || record_system_audio;
-        let mut audio_samples_for_thread = None;
+        let mut audio_sys_buf = None;
+        let mut audio_mic_buf = None;
         let mut audio_sample_rate = 0u32;
         let mut audio_channels = 0u16;
+        let mut audio_start_instant = None;
 
         if wants_audio {
             match start_audio_capture(record_mic, record_system_audio, Arc::clone(&self.is_paused)) {
                 Ok(handle) => {
-                    audio_samples_for_thread = Some(handle.shared_samples());
+                    audio_sys_buf = handle.system_samples();
+                    audio_mic_buf = handle.mic_samples();
                     audio_sample_rate = handle.sample_rate();
                     audio_channels = handle.channels();
+                    audio_start_instant = Some(handle.start_instant());
                     self.audio_handle = Some(handle);
                 }
                 Err(e) => {
-                    log::warn!("Audio capture failed to start, continuing without audio: {}", e);
+                    log::error!("Audio capture failed to start, continuing without audio: {}", e);
                 }
             }
         }
@@ -165,8 +169,12 @@ impl ScreenRecorder {
                     }
                 };
 
+                // Record when video capture actually starts (for audio sync)
+                let video_start_instant = std::time::Instant::now();
+
                 // Start FFmpeg process for real-time encoding
-                let video_output = if audio_samples_for_thread.is_some() {
+                let has_audio = audio_sys_buf.is_some() || audio_mic_buf.is_some();
+                let video_output = if has_audio {
                     // If audio will be muxed later, write video to a temp file
                     output_path.with_extension("tmp.mp4")
                 } else {
@@ -230,13 +238,45 @@ impl ScreenRecorder {
                 }
 
                 // Mux audio if we have audio data
-                if let Some(audio_buf) = audio_samples_for_thread {
-                    std::thread::sleep(std::time::Duration::from_millis(100));
-                    let samples = std::mem::take(&mut *audio_buf.lock().unwrap());
-                    if !samples.is_empty() {
-                        log::info!("Muxing {} audio samples", samples.len());
+                if has_audio {
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+
+                    // Drain separate buffers
+                    let sys_samples = audio_sys_buf
+                        .as_ref()
+                        .map(|b| std::mem::take(&mut *b.lock().unwrap()))
+                        .unwrap_or_default();
+                    let mic_samples = audio_mic_buf
+                        .as_ref()
+                        .map(|b| std::mem::take(&mut *b.lock().unwrap()))
+                        .unwrap_or_default();
+
+                    log::info!(
+                        "Audio buffers - system: {} samples, mic: {} samples",
+                        sys_samples.len(),
+                        mic_samples.len()
+                    );
+
+                    // Calculate how many samples to trim from the start
+                    // (audio capture started before the first video frame)
+                    let trim_secs = audio_start_instant
+                        .map(|a| video_start_instant.duration_since(a).as_secs_f64())
+                        .unwrap_or(0.0);
+                    let trim_samples =
+                        (trim_secs * audio_sample_rate as f64 * audio_channels as f64) as usize;
+                    log::info!(
+                        "Audio/video sync: trimming {:.3}s ({} samples) from audio start",
+                        trim_secs,
+                        trim_samples
+                    );
+
+                    // Mix system + mic audio and trim for sync
+                    let mixed = mix_and_trim(&sys_samples, &mic_samples, trim_samples);
+                    log::info!("Mixed audio: {} samples", mixed.len());
+
+                    if !mixed.is_empty() {
                         let audio_data = AudioData {
-                            samples,
+                            samples: mixed,
                             sample_rate: audio_sample_rate,
                             channels: audio_channels,
                         };

@@ -49,15 +49,27 @@ const DEFAULT_STATE: RecorderState = {
 const [state, setState] = createSignal<RecorderState>({ ...DEFAULT_STATE });
 let timerInterval: ReturnType<typeof setInterval> | null = null;
 
-// Listen for stop event from overlay window
+// Listen for stop event from overlay or global shortcut
+// Recording is stopped but encoding is still in progress
 listen("recording-stopped", () => {
   stopTimer();
-  setState((prev) => ({ ...prev, status: "idle" }));
+  setState((prev) => ({ ...prev, status: "encoding" }));
 });
 
-// Listen for recording-saved event from backend
+// Listen for recording-saved event from backend — encoding is done, ready for new recording
 listen<string>("recording-saved", (event) => {
-  setState((prev) => ({ ...prev, outputPath: event.payload }));
+  setState((prev) => ({ ...prev, status: "idle", outputPath: event.payload }));
+});
+
+// Listen for pause/resume events from global shortcut
+listen("recording-paused", () => {
+  stopTimer();
+  setState((prev) => ({ ...prev, status: "paused" }));
+});
+
+listen("recording-resumed", () => {
+  startTimer();
+  setState((prev) => ({ ...prev, status: "recording" }));
 });
 
 async function loadSources() {

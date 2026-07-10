@@ -157,6 +157,24 @@
   text-align: center;
 }
 
+/* Encoding indicator */
+.encoding-indicator {
+  padding: 10px 16px;
+  background: rgba(255, 200, 50, 0.12);
+  border: 1px solid rgba(255, 200, 50, 0.4);
+  border-radius: var(--radius);
+  color: #ffc832;
+  font-size: 13px;
+  font-weight: 600;
+  text-align: center;
+  animation: pulse-encoding 1.5s ease-in-out infinite;
+}
+
+@keyframes pulse-encoding {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.5; }
+}
+
 /* Controls */
 .controls {
   display: flex;
