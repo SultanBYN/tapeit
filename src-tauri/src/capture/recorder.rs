@@ -9,6 +9,7 @@ use scap::{
 };
 use serde::{Deserialize, Serialize};
 use std::sync::mpsc;
+use std::time::Duration;
 use tauri::{AppHandle, Emitter};
 
 use crate::audio::{AudioData, AudioHandle, mix_and_trim, start_audio_capture};
@@ -38,7 +39,7 @@ pub enum RecordingState {
 pub struct ScreenRecorder {
     state: Arc<Mutex<RecordingState>>,
     is_paused: Arc<AtomicBool>,
-    stop_signal: Option<mpsc::Sender<()>>,
+    stop_flag: Option<Arc<AtomicBool>>,
     audio_handle: Option<AudioHandle>,
     last_error: Arc<Mutex<Option<String>>>,
 }
@@ -48,7 +49,7 @@ impl ScreenRecorder {
         Self {
             state: Arc::new(Mutex::new(RecordingState::Idle)),
             is_paused: Arc::new(AtomicBool::new(false)),
-            stop_signal: None,
+            stop_flag: None,
             audio_handle: None,
             last_error: Arc::new(Mutex::new(None)),
         }
@@ -105,8 +106,8 @@ impl ScreenRecorder {
             }
         }
 
-        let (stop_tx, stop_rx) = mpsc::channel::<()>();
-        self.stop_signal = Some(stop_tx);
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        self.stop_flag = Some(Arc::clone(&stop_flag));
 
         let state = Arc::clone(&self.state);
         let is_paused = Arc::clone(&self.is_paused);
@@ -141,21 +142,80 @@ impl ScreenRecorder {
                     *state.lock().unwrap() = RecordingState::Idle;
                 };
 
-                let mut capturer = match Capturer::build(send_options.into_inner()) {
-                    Ok(c) => c,
+                // Dedicated frame-reader thread. `scap::Capturer::get_next_frame`
+                // blocks until the backend delivers a frame, so if it were called
+                // directly from the encode loop below, a backend that stalls (or
+                // simply hasn't produced the next frame yet) would prevent us from
+                // ever observing the stop flag. By isolating the blocking read on
+                // its own thread and shipping frames over a bounded channel, the
+                // encode loop can poll the stop flag on a timeout and always stop
+                // promptly. The bound applies natural backpressure so frames are
+                // not accumulated in memory.
+                let (frame_tx, frame_rx) = mpsc::sync_channel::<Frame>(8);
+                let reader_stop = Arc::clone(&stop_flag);
+                let reader_paused = Arc::clone(&is_paused);
+                let reader_err = Arc::clone(&last_error);
+                let _reader = match std::thread::Builder::new()
+                    .name("tapeit-reader".into())
+                    .spawn(move || {
+                        let mut capturer = match Capturer::build(send_options.into_inner()) {
+                            Ok(c) => c,
+                            Err(e) => {
+                                *reader_err.lock().unwrap() =
+                                    Some(format!("Failed to build capturer: {:?}", e));
+                                return;
+                            }
+                        };
+                        capturer.start_capture();
+
+                        while !reader_stop.load(Ordering::Relaxed) {
+                            match capturer.get_next_frame() {
+                                Ok(frame) => {
+                                    // Drop frames captured while paused so they are
+                                    // not encoded, but keep draining the backend.
+                                    if reader_paused.load(Ordering::Relaxed) {
+                                        continue;
+                                    }
+                                    if frame_tx.send(frame).is_err() {
+                                        break; // encode loop has gone away
+                                    }
+                                }
+                                Err(_) => break, // capture ended / sender side closed
+                            }
+                        }
+
+                        capturer.stop_capture();
+                    }) {
+                    Ok(handle) => handle,
                     Err(e) => {
-                        set_error(format!("Failed to build capturer: {:?}", e));
+                        set_error(format!("Failed to spawn reader thread: {}", e));
                         return;
                     }
                 };
-                capturer.start_capture();
 
-                // Capture the first frame to get dimensions, then start FFmpeg
-                let first_frame = match capturer.get_next_frame() {
-                    Ok(f) => f,
-                    Err(e) => {
-                        set_error(format!("Failed to capture first frame: {:?}", e));
-                        capturer.stop_capture();
+                // Wait for the first frame to learn the capture dimensions,
+                // while still honoring the stop flag and build errors.
+                let first_frame = loop {
+                    match frame_rx.recv_timeout(Duration::from_millis(100)) {
+                        Ok(f) => break Some(f),
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            if stop_flag.load(Ordering::Relaxed)
+                                || last_error.lock().unwrap().is_some()
+                            {
+                                break None;
+                            }
+                        }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break None,
+                    }
+                };
+
+                let first_frame = match first_frame {
+                    Some(f) => f,
+                    None => {
+                        // Stopped before any frame arrived, or the capturer failed
+                        // to build (error already recorded by the reader thread).
+                        stop_flag.store(true, Ordering::Relaxed);
+                        *state.lock().unwrap() = RecordingState::Idle;
                         return;
                     }
                 };
@@ -164,7 +224,7 @@ impl ScreenRecorder {
                     Frame::BGRA(f) => (f.width as u32, f.height as u32),
                     _ => {
                         set_error("Unexpected frame format".into());
-                        capturer.stop_capture();
+                        stop_flag.store(true, Ordering::Relaxed);
                         return;
                     }
                 };
@@ -185,7 +245,7 @@ impl ScreenRecorder {
                     Ok(e) => e,
                     Err(e) => {
                         set_error(format!("Failed to start encoder: {}", e));
-                        capturer.stop_capture();
+                        stop_flag.store(true, Ordering::Relaxed);
                         return;
                     }
                 };
@@ -196,18 +256,15 @@ impl ScreenRecorder {
                 }
                 drop(first_frame); // Free memory immediately
 
-                // Main capture loop — stream frames directly to FFmpeg
+                // Main encode loop — pull frames from the reader and stream them
+                // to FFmpeg. The timeout guarantees we re-check the stop flag
+                // even when no new frames are arriving.
                 loop {
-                    if stop_rx.try_recv().is_ok() {
+                    if stop_flag.load(Ordering::Relaxed) {
                         break;
                     }
 
-                    if is_paused.load(Ordering::Relaxed) {
-                        std::thread::sleep(std::time::Duration::from_millis(50));
-                        continue;
-                    }
-
-                    match capturer.get_next_frame() {
+                    match frame_rx.recv_timeout(Duration::from_millis(100)) {
                         Ok(frame) => {
                             if let Err(e) = encoder.write_frame(&frame) {
                                 log::error!("Frame write error: {}", e);
@@ -215,14 +272,19 @@ impl ScreenRecorder {
                             }
                             // Frame is dropped here — no memory accumulation
                         }
-                        Err(e) => {
-                            log::error!("Frame capture error: {:?}", e);
-                            break;
-                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     }
                 }
 
-                capturer.stop_capture();
+                // Signal the reader to stop and unblock it if it is parked on a
+                // full channel. We intentionally do not join it here: if the
+                // backend has stalled inside get_next_frame the reader can only
+                // exit once the next frame (or a capture error) arrives, and we
+                // must not let finalization — and thus the saved file — wait on
+                // that. The reader closes itself (and the capture) on its own.
+                stop_flag.store(true, Ordering::Relaxed);
+                drop(frame_rx);
 
                 // Finalize video encoding (closes FFmpeg stdin, waits for exit)
                 *state.lock().unwrap() = RecordingState::Encoding;
@@ -317,8 +379,8 @@ impl ScreenRecorder {
             handle.stop();
         }
 
-        if let Some(tx) = self.stop_signal.take() {
-            let _ = tx.send(());
+        if let Some(flag) = self.stop_flag.take() {
+            flag.store(true, Ordering::Relaxed);
             Ok(())
         } else {
             Err("No active recording to stop".into())

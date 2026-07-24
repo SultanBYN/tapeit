@@ -1,7 +1,8 @@
 use scap::frame::Frame;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::thread::JoinHandle;
 
 use crate::audio::AudioData;
 
@@ -9,6 +10,8 @@ use crate::audio::AudioData;
 pub struct StreamingEncoder {
     child: Child,
     output_path: PathBuf,
+    /// Background thread that continuously drains FFmpeg's stderr.
+    stderr_thread: Option<JoinHandle<Vec<u8>>>,
 }
 
 impl StreamingEncoder {
@@ -20,8 +23,9 @@ impl StreamingEncoder {
                 .map_err(|e| format!("Failed to create output dir: {}", e))?;
         }
 
-        let child = Command::new("ffmpeg")
+        let mut child = Command::new("ffmpeg")
             .args([
+                "-hide_banner",
                 "-y",
                 "-f", "rawvideo",
                 "-pixel_format", "bgra",
@@ -40,9 +44,27 @@ impl StreamingEncoder {
             .spawn()
             .map_err(|e| format!("Failed to spawn ffmpeg: {}. Is ffmpeg installed?", e))?;
 
+        // Drain stderr on a dedicated thread. FFmpeg writes progress/stats to
+        // stderr continuously; if this pipe is left unread its OS buffer fills
+        // (~64KB), FFmpeg blocks writing to it and stops reading stdin, which
+        // in turn blocks our frame writes and deadlocks the capture loop — so
+        // "stop" would never be observed. Reading it out keeps FFmpeg flowing
+        // and preserves the log for error reporting on failure.
+        let stderr_thread = child.stderr.take().map(|mut err| {
+            std::thread::Builder::new()
+                .name("tapeit-ffmpeg-stderr".into())
+                .spawn(move || {
+                    let mut buf = Vec::new();
+                    let _ = err.read_to_end(&mut buf);
+                    buf
+                })
+                .expect("failed to spawn ffmpeg stderr drain thread")
+        });
+
         Ok(Self {
             child,
             output_path: output_path.to_path_buf(),
+            stderr_thread,
         })
     }
 
@@ -63,14 +85,23 @@ impl StreamingEncoder {
         // Close stdin to signal end of input
         drop(self.child.stdin.take());
 
-        let output = self.child
-            .wait_with_output()
+        let status = self
+            .child
+            .wait()
             .map_err(|e| format!("FFmpeg error: {}", e))?;
 
-        if output.status.success() {
+        // Collect the stderr that the drain thread has been reading. It returns
+        // once FFmpeg exits and closes the pipe (which just happened).
+        let stderr = self
+            .stderr_thread
+            .take()
+            .and_then(|h| h.join().ok())
+            .map(|buf| String::from_utf8_lossy(&buf).into_owned())
+            .unwrap_or_default();
+
+        if status.success() {
             Ok(self.output_path)
         } else {
-            let stderr = String::from_utf8_lossy(&output.stderr);
             Err(format!("FFmpeg failed: {}", stderr))
         }
     }
