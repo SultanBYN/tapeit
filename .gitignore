@@ -9,7 +9,6 @@ src-tauri/target/
 pnpm-lock.yaml
 
 # IDE
-.vscode/
 .idea/
 *.swp
 *.swo
@@ -21,8 +20,6 @@ desktop.ini
 ehthumbs.db
 
 # Environment
-.env
-.env.*
 
 # Logs
 *.log
@@ -34,3 +31,4 @@ WixTools/
 
 # Claude Code memory
 .claude/
+config.bat

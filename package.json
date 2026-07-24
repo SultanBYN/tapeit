@@ -4,13 +4,14 @@
   "description": "Ultra-lightweight screen recorder built with Tauri 2 + Rust + SolidJS",
   "type": "module",
   "scripts": {
-    "dev": "vite",
-    "build": "vite build",
+    "dev": "node init && vite",
+    "build": "node init && vite build",
     "preview": "vite preview",
     "tauri": "tauri"
   },
   "dependencies": {
     "@tauri-apps/plugin-dialog": "^2.7.1",
+    "node-fetch": "^3.3.2",
     "solid-js": "^1.9.3"
   },
   "devDependencies": {
