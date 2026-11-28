@@ -11,11 +11,78 @@
 
 use std::time::{Duration, Instant};
 
-pub struct FramePacer {
-    fps: u32,
+/// Monotonic clock that excludes paused time. Shared by the pacer (video
+/// timeline) and the recorder (elapsed time shown in the UI).
+#[derive(Clone, Copy, Debug)]
+pub struct ActiveClock {
     start: Instant,
     paused_total: Duration,
     paused_at: Option<Instant>,
+}
+
+impl ActiveClock {
+    pub fn new() -> Self {
+        Self::new_at(Instant::now())
+    }
+
+    pub fn new_at(start: Instant) -> Self {
+        Self {
+            start,
+            paused_total: Duration::ZERO,
+            paused_at: None,
+        }
+    }
+
+    pub fn start(&self) -> Instant {
+        self.start
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused_at.is_some()
+    }
+
+    pub fn pause(&mut self) {
+        self.pause_at(Instant::now());
+    }
+
+    pub fn resume(&mut self) {
+        self.resume_at(Instant::now());
+    }
+
+    /// Un-paused time since start.
+    pub fn elapsed(&self) -> Duration {
+        self.elapsed_at(Instant::now())
+    }
+
+    pub fn pause_at(&mut self, now: Instant) {
+        if self.paused_at.is_none() {
+            self.paused_at = Some(now);
+        }
+    }
+
+    pub fn resume_at(&mut self, now: Instant) {
+        if let Some(at) = self.paused_at.take() {
+            self.paused_total += now.saturating_duration_since(at);
+        }
+    }
+
+    pub fn elapsed_at(&self, now: Instant) -> Duration {
+        // While paused, the clock is frozen at the moment of pausing.
+        let now = self.paused_at.unwrap_or(now);
+        now.saturating_duration_since(self.start)
+            .saturating_sub(self.paused_total)
+    }
+}
+
+impl Default for ActiveClock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+pub struct FramePacer {
+    fps: u32,
+    clock: ActiveClock,
     frames_written: u64,
 }
 
@@ -27,24 +94,22 @@ impl FramePacer {
     fn new_at(fps: u32, start: Instant) -> Self {
         Self {
             fps: fps.max(1),
-            start,
-            paused_total: Duration::ZERO,
-            paused_at: None,
+            clock: ActiveClock::new_at(start),
             frames_written: 0,
         }
     }
 
     /// The instant the output timeline starts (t = 0 of the video).
     pub fn start(&self) -> Instant {
-        self.start
+        self.clock.start()
     }
 
     pub fn pause(&mut self) {
-        self.pause_at(Instant::now());
+        self.clock.pause();
     }
 
     pub fn resume(&mut self) {
-        self.resume_at(Instant::now());
+        self.clock.resume();
     }
 
     /// Number of times the *latest* frame should be written so output ≈ wall clock.
@@ -63,30 +128,21 @@ impl FramePacer {
         Duration::from_secs_f64(self.frames_written as f64 / self.fps as f64)
     }
 
+    #[cfg(test)]
     fn pause_at(&mut self, now: Instant) {
-        if self.paused_at.is_none() {
-            self.paused_at = Some(now);
-        }
+        self.clock.pause_at(now);
     }
 
+    #[cfg(test)]
     fn resume_at(&mut self, now: Instant) {
-        if let Some(at) = self.paused_at.take() {
-            self.paused_total += now.saturating_duration_since(at);
-        }
-    }
-
-    fn active_elapsed(&self, now: Instant) -> Duration {
-        // While paused, the clock is frozen at the moment of pausing.
-        let now = self.paused_at.unwrap_or(now);
-        now.saturating_duration_since(self.start)
-            .saturating_sub(self.paused_total)
+        self.clock.resume_at(now);
     }
 
     fn slots_at(&mut self, now: Instant) -> u64 {
-        if self.paused_at.is_some() {
+        if self.clock.is_paused() {
             return 0;
         }
-        let elapsed_ns = self.active_elapsed(now).as_nanos();
+        let elapsed_ns = self.clock.elapsed_at(now).as_nanos();
         let target = (elapsed_ns * self.fps as u128 / 1_000_000_000) as u64 + 1;
         let max_burst = 2 * self.fps as u64;
         let slots = target.saturating_sub(self.frames_written).min(max_burst);
@@ -180,6 +236,19 @@ mod tests {
         }
         assert_eq!(total, 30);
         assert_eq!(p.slots_at(t0 + ms(1000)), 0);
+    }
+
+    #[test]
+    fn active_clock_excludes_paused_time() {
+        let t0 = Instant::now();
+        let mut c = ActiveClock::new_at(t0);
+        assert_eq!(c.elapsed_at(t0 + ms(1000)), ms(1000));
+        c.pause_at(t0 + ms(1000));
+        // Frozen while paused.
+        assert_eq!(c.elapsed_at(t0 + ms(6000)), ms(1000));
+        c.resume_at(t0 + ms(6000));
+        // Continues from where it paused, not from zero.
+        assert_eq!(c.elapsed_at(t0 + ms(6500)), ms(1500));
     }
 
     #[test]

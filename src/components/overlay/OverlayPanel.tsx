@@ -1,45 +1,54 @@
 import { Component, Show, createSignal, onCleanup, onMount } from "solid-js";
 import { invoke } from "@tauri-apps/api/core";
-import { emit, listen } from "@tauri-apps/api/event";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+
+const ELAPSED_POLL_MS = 250;
 
 export const OverlayPanel: Component = () => {
   const [seconds, setSeconds] = createSignal(0);
   const [isPaused, setIsPaused] = createSignal(false);
   const [isStopping, setIsStopping] = createSignal(false);
   const [error, setError] = createSignal<string | null>(null);
-  let timerInterval: ReturnType<typeof setInterval> | null = null;
+  let elapsedPoll: ReturnType<typeof setInterval> | null = null;
+  let unlistenState: UnlistenFn | null = null;
+  let disposed = false;
 
-  onMount(() => {
-    startTimer();
+  async function pollElapsed() {
+    try {
+      const ms = await invoke<number>("get_elapsed_ms");
+      setSeconds(Math.floor(ms / 1000));
+    } catch (err) {
+      console.error("Failed to read elapsed time:", err);
+    }
+  }
 
-    // Listen for shortcut-triggered pause/resume so overlay UI stays in sync
-    listen("recording-paused", () => {
-      setIsPaused(true);
+  onMount(async () => {
+    // The backend is the single source of truth for time and pause state.
+    void pollElapsed();
+    elapsedPoll = setInterval(pollElapsed, ELAPSED_POLL_MS);
+
+    const unlisten = await listen<{ state: string }>("recording-state", (event) => {
+      setIsPaused(event.payload.state === "Paused");
     });
-    listen("recording-resumed", () => {
-      setIsPaused(false);
-    });
+    if (disposed) unlisten();
+    else unlistenState = unlisten;
+
+    // Catch up in case the state changed before the listener was attached.
+    try {
+      const current = JSON.parse(await invoke<string>("get_recording_state"));
+      setIsPaused(current === "Paused");
+    } catch {
+      /* best effort */
+    }
   });
 
   onCleanup(() => {
-    stopTimer();
+    disposed = true;
+    if (elapsedPoll) clearInterval(elapsedPoll);
+    elapsedPoll = null;
+    unlistenState?.();
   });
-
-  function startTimer() {
-    timerInterval = setInterval(() => {
-      if (!isPaused()) {
-        setSeconds((s) => s + 1);
-      }
-    }, 1000);
-  }
-
-  function stopTimer() {
-    if (timerInterval) {
-      clearInterval(timerInterval);
-      timerInterval = null;
-    }
-  }
 
   function formatTime(totalSeconds: number): string {
     const hrs = Math.floor(totalSeconds / 3600);
@@ -52,13 +61,8 @@ export const OverlayPanel: Component = () => {
 
   async function handlePauseResume() {
     try {
-      if (isPaused()) {
-        await invoke("resume_recording");
-        setIsPaused(false);
-      } else {
-        await invoke("pause_recording");
-        setIsPaused(true);
-      }
+      // isPaused updates from the resulting recording-state event.
+      await invoke(isPaused() ? "resume_recording" : "pause_recording");
     } catch (err) {
       console.error("Pause/resume failed:", err);
       setError(String(err));
@@ -68,7 +72,6 @@ export const OverlayPanel: Component = () => {
   async function handleStop() {
     if (isStopping()) return;
     setIsStopping(true);
-    stopTimer();
 
     try {
       await invoke("stop_recording");
@@ -82,7 +85,6 @@ export const OverlayPanel: Component = () => {
     // hide_overlay closes this window and destroys the JS context —
     // any invoke() after it would never execute.
     try {
-      await emit("recording-stopped");
       await invoke("restore_main");
     } catch {
       /* best effort */

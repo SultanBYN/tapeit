@@ -20,12 +20,12 @@ Run `cargo tauri dev` and record the outcome of each case in the PR description:
 Note each resulting file's duration against wall-clock time (`ffprobe -show_entries format=duration`). The durations are **expected** to be short on static screens; Phase 2 fixes that. Here we only confirm that Stop works.
 
 ### 3. CI — `.github/workflows/ci.yml`
-Matrix: `windows-latest`, `macos-latest`, `ubuntu-22.04`.
+Matrix: `windows-latest`, `macos-latest`, `ubuntu-24.04`. (Not 22.04: its PipeWire 0.3.48 headers are too old for `libspa 0.8`, which scap pulls in — `spa_video_info_raw` has no `flags` field and a signed `modifier` there.)
 
 ```yaml
 jobs:
   check:
-    strategy: { fail-fast: false, matrix: { os: [windows-latest, macos-latest, ubuntu-22.04] } }
+    strategy: { fail-fast: false, matrix: { os: [windows-latest, macos-latest, ubuntu-24.04] } }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4

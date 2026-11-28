@@ -1,0 +1,24 @@
+Tapeit bundles FFmpeg
+=====================
+
+Tapeit installers include a copy of the FFmpeg command-line program
+("ffmpeg", installed next to the Tapeit executable). Tapeit runs it as a
+separate process; it is not linked into Tapeit.
+
+The bundled build is configured with --enable-gpl --enable-version3
+--enable-libx264, so it is distributed under the GNU General Public
+License, version 3. The full license text is in GPL-3.0.txt next to this file.
+
+Builds (pinned in scripts/fetch-ffmpeg.sh and scripts/fetch-ffmpeg.ps1),
+taken from https://github.com/eugeneware/ffmpeg-static/releases/tag/b6.1.1:
+
+  Windows x86_64   FFmpeg 6.1.1  (www.gyan.dev "essentials" build)
+  macOS arm64      FFmpeg 6.0
+  macOS x86_64     FFmpeg 6.1.1  (evermeet.cx)
+  Linux x86_64     FFmpeg 7.0.2  (johnvansickle.com static build)
+
+FFmpeg source code: https://ffmpeg.org/download.html
+                    https://github.com/FFmpeg/FFmpeg
+x264 source code:   https://code.videolan.org/videolan/x264
+
+FFmpeg is a trademark of Fabrice Bellard, originator of the FFmpeg project.

@@ -45,7 +45,7 @@ Lookup order:
 
 ### 5. Release CI (`.github/workflows/release.yml`)
 - Trigger: tag `v*` (and `workflow_dispatch`).
-- Matrix: windows-latest (msi/nsis), macos-latest (aarch64 dmg) + macos-13 (x86_64 dmg), ubuntu-22.04 (deb, AppImage).
+- Matrix: windows-latest (msi/nsis), macos-latest (aarch64 dmg) + macos-13 (x86_64 dmg), ubuntu-24.04 (deb, AppImage; 22.04 cannot build libspa 0.8 — see 01).
 - Steps: checkout → toolchains → linux deps (same as `ci.yml`) → `scripts/fetch-ffmpeg` → `tauri-apps/tauri-action` (pin the version) creating a **draft** GitHub release.
 - Bundle size check: log the installer sizes. FFmpeg adds about 30–80 MB, which breaks the "~5 MB" claim; update the docs in Phase 8 accordingly ("~5 MB app + FFmpeg").
 

@@ -1,287 +1,380 @@
-use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{SampleFormat, Stream, StreamConfig};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Instant;
+//! Audio capture: each source streams to its own float WAV in its native
+//! sample rate and channel count. FFmpeg resamples, aligns and mixes them at
+//! mux time (see `encoder::mux`).
+//!
+//! Threads per recording:
+//! - `tapeit-audio` owns the cpal mic stream (`cpal::Stream` is `!Send`) and
+//!   the platform [`SystemAudioSource`](super::system::SystemAudioSource).
+//! - `tapeit-audio-writer-{mic|sys}` receives chunks and writes the WAV, so
+//!   the real-time cpal callback never touches the disk or a mutex.
 
-/// Collected audio data ready for encoding.
-pub struct AudioData {
-    pub samples: Vec<f32>,
-    pub sample_rate: u32,
-    pub channels: u16,
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::{FromSample, Sample, SampleFormat, SizedSample, Stream, StreamConfig, SupportedStreamConfig};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::Arc;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use super::system::{self, SystemAudioSource};
+use super::wav::WavStreamWriter;
+
+/// Bound of each source's callback → writer queue (in chunks).
+const CHUNK_QUEUE: usize = 256;
+
+/// One audio callback's worth of interleaved samples.
+pub(crate) struct Chunk {
+    /// When the callback delivered this buffer.
+    at: Instant,
+    samples: Vec<f32>,
 }
 
-impl AudioData {
-    pub fn is_empty(&self) -> bool {
-        self.samples.is_empty()
+/// A finished per-source WAV, ready to be muxed.
+#[derive(Debug, Clone)]
+pub struct AudioTrack {
+    pub path: PathBuf,
+    pub sample_rate: u32,
+    pub channels: u16,
+    /// Capture time of the first sample written, or `None` if nothing was.
+    pub first_sample_at: Option<Instant>,
+    /// Chunks dropped because the writer queue was full.
+    pub dropped_chunks: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Source {
+    Mic,
+    System,
+}
+
+impl Source {
+    fn tag(self) -> &'static str {
+        match self {
+            Source::Mic => "mic",
+            Source::System => "sys",
+        }
     }
 }
 
-/// Handle to a running audio capture session.
-/// Audio streams run on a dedicated thread (since cpal Stream is !Send).
-/// System and mic audio use **separate buffers** to avoid interleaved chunks.
+/// Handle to a running audio capture session. `Send`: the streams live on the
+/// `tapeit-audio` thread, this only holds a flag and join handles.
 pub struct AudioHandle {
-    system_samples: Option<Arc<Mutex<Vec<f32>>>>,
-    mic_samples: Option<Arc<Mutex<Vec<f32>>>>,
-    sample_rate: u32,
-    channels: u16,
-    /// Signals the audio thread to stop
     stop_flag: Arc<AtomicBool>,
-    /// When audio capture started (for sync with video)
-    start_instant: Instant,
+    audio_thread: Option<JoinHandle<()>>,
+    writers: Vec<JoinHandle<AudioTrack>>,
 }
 
 impl AudioHandle {
-    pub fn system_samples(&self) -> Option<Arc<Mutex<Vec<f32>>>> {
-        self.system_samples.as_ref().map(Arc::clone)
+    /// Stop all streams, wait for the writers to drain, and finalize the WAVs.
+    pub fn stop_and_finalize(mut self) -> Vec<AudioTrack> {
+        self.stop_flag.store(true, Ordering::Relaxed);
+        // Joining the audio thread drops the streams, which drops each
+        // callback's sender and lets the writer threads see the end.
+        if let Some(t) = self.audio_thread.take() {
+            if t.join().is_err() {
+                log::error!("Audio thread panicked");
+            }
+        }
+        std::mem::take(&mut self.writers)
+            .into_iter()
+            .filter_map(|w| match w.join() {
+                Ok(track) => Some(track),
+                Err(_) => {
+                    log::error!("Audio writer thread panicked");
+                    None
+                }
+            })
+            .collect()
     }
+}
 
-    pub fn mic_samples(&self) -> Option<Arc<Mutex<Vec<f32>>>> {
-        self.mic_samples.as_ref().map(Arc::clone)
-    }
-
-    pub fn sample_rate(&self) -> u32 {
-        self.sample_rate
-    }
-
-    pub fn channels(&self) -> u16 {
-        self.channels
-    }
-
-    pub fn start_instant(&self) -> Instant {
-        self.start_instant
-    }
-
-    /// Signal the audio thread to stop. Streams will be dropped on their thread.
-    pub fn stop(&self) {
+impl Drop for AudioHandle {
+    fn drop(&mut self) {
+        // Never leave streams running if the handle is dropped without finalizing.
         self.stop_flag.store(true, Ordering::Relaxed);
     }
 }
 
-/// Mix two audio buffers by summing corresponding samples.
-/// If lengths differ, the shorter buffer is zero-padded.
-/// Optionally trims `trim_samples` from the start (for audio/video sync).
-pub fn mix_and_trim(
-    system: &[f32],
-    mic: &[f32],
-    trim_samples: usize,
-) -> Vec<f32> {
-    let max_len = system.len().max(mic.len());
-    if max_len == 0 {
-        return Vec::new();
-    }
-
-    let start = trim_samples.min(max_len);
-    let mut mixed = Vec::with_capacity(max_len - start);
-
-    for i in start..max_len {
-        let s = if i < system.len() { system[i] } else { 0.0 };
-        let m = if i < mic.len() { mic[i] } else { 0.0 };
-        mixed.push((s + m).clamp(-1.0, 1.0));
-    }
-
-    mixed
-}
-
-// AudioHandle only contains Arc types and atomics — all Send+Sync
-// (the actual Stream lives on the audio thread, not here)
-
-/// Start audio capture on a dedicated thread.
-/// Returns an AudioHandle that can be stored in Send+Sync contexts.
+/// Start the requested sources. Temp WAVs go to
+/// `<temp_dir>/<stem>.{mic|sys}.tmp.wav`. A source that fails is logged and
+/// skipped; this only errors when no source could be started.
 pub fn start_audio_capture(
     record_mic: bool,
     record_system: bool,
     is_paused: Arc<AtomicBool>,
+    temp_dir: &Path,
+    stem: &str,
 ) -> Result<AudioHandle, String> {
-    let system_samples: Arc<Mutex<Vec<f32>>> = Arc::new(Mutex::new(Vec::new()));
-    let mic_samples: Arc<Mutex<Vec<f32>>> = Arc::new(Mutex::new(Vec::new()));
+    let mut sources = Vec::new();
+    if record_system {
+        sources.push(Source::System);
+    }
+    if record_mic {
+        sources.push(Source::Mic);
+    }
+    if sources.is_empty() {
+        return Err("No audio sources requested".into());
+    }
+    let sources: Vec<(Source, PathBuf)> = sources
+        .into_iter()
+        .map(|s| (s, temp_dir.join(format!("{}.{}.tmp.wav", stem, s.tag()))))
+        .collect();
+
     let stop_flag = Arc::new(AtomicBool::new(false));
+    let thread_stop = Arc::clone(&stop_flag);
+    let (ready_tx, ready_rx) = mpsc::channel::<Vec<JoinHandle<AudioTrack>>>();
 
-    // We need to probe the audio config before spawning the thread
-    // so we can return it in the handle. Probe on the current thread.
-    let host = cpal::default_host();
-    let (sample_rate, channels) = probe_audio_config(&host, record_system)?;
-
-    let sys_clone = Arc::clone(&system_samples);
-    let mic_clone = Arc::clone(&mic_samples);
-    let stop_clone = Arc::clone(&stop_flag);
-    let is_paused_clone = Arc::clone(&is_paused);
-    let sys_for_log = Arc::clone(&system_samples);
-    let mic_for_log = Arc::clone(&mic_samples);
-
-    let record_mic_flag = record_mic;
-    let record_system_flag = record_system;
-
-    std::thread::Builder::new()
+    let audio_thread = std::thread::Builder::new()
         .name("tapeit-audio".into())
         .spawn(move || {
             let host = cpal::default_host();
-            let mut streams: Vec<Stream> = Vec::new();
+            let mut live: Vec<LiveSource> = Vec::new();
+            let mut writers = Vec::new();
 
-            if record_system_flag {
-                match build_system_audio_stream(&host, &sys_clone, &is_paused_clone) {
-                    Ok(stream) => {
-                        streams.push(stream);
-                        log::info!("System audio capture started");
+            for (source, path) in sources {
+                match start_source(&host, source, path, &is_paused) {
+                    Ok((stream, writer)) => {
+                        live.push(stream);
+                        writers.push(writer);
                     }
-                    Err(e) => log::error!("System audio capture FAILED: {}", e),
+                    Err(e) => log::error!("{} audio capture FAILED: {}", source.tag(), e),
                 }
             }
 
-            if record_mic_flag {
-                match build_mic_stream(&host, &mic_clone, &is_paused_clone) {
-                    Ok(stream) => {
-                        streams.push(stream);
-                        log::info!("Microphone capture started");
-                    }
-                    Err(e) => log::error!("Microphone capture FAILED: {}", e),
-                }
+            let started = !live.is_empty();
+            let _ = ready_tx.send(writers);
+            if !started {
+                return;
             }
 
-            // Log sample count periodically to confirm audio is flowing
-            let mut log_counter = 0u32;
-            while !stop_clone.load(Ordering::Relaxed) {
-                std::thread::sleep(std::time::Duration::from_millis(50));
-                log_counter += 1;
-                if log_counter.is_multiple_of(40) {
-                    let sys_count = sys_for_log.lock().unwrap().len();
-                    let mic_count = mic_for_log.lock().unwrap().len();
-                    log::info!("Audio samples - system: {}, mic: {}", sys_count, mic_count);
-                }
+            while !thread_stop.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(50));
             }
-
-            // Streams dropped here, stopping capture
-            drop(streams);
-            log::info!("Audio thread stopped");
+            // Stopping each source drops its sender, which ends its writer.
+            for source in live {
+                source.shutdown();
+            }
+            log::info!("Audio streams stopped");
         })
         .map_err(|e| format!("Failed to spawn audio thread: {}", e))?;
 
-    let start_instant = Instant::now();
+    let writers = ready_rx
+        .recv()
+        .map_err(|_| "Audio thread exited before starting".to_string())?;
+    if writers.is_empty() {
+        let _ = audio_thread.join();
+        return Err("No audio source could be started".into());
+    }
 
     Ok(AudioHandle {
-        system_samples: if record_system { Some(system_samples) } else { None },
-        mic_samples: if record_mic { Some(mic_samples) } else { None },
-        sample_rate,
-        channels,
         stop_flag,
-        start_instant,
+        audio_thread: Some(audio_thread),
+        writers,
     })
 }
 
-/// Probe audio config to get sample rate and channels without creating streams.
-fn probe_audio_config(host: &cpal::Host, use_output: bool) -> Result<(u32, u16), String> {
-    #[cfg(target_os = "windows")]
-    if use_output {
-        let device = host
-            .default_output_device()
-            .ok_or("No output device for loopback")?;
-        let config = device
-            .default_output_config()
-            .map_err(|e| format!("Failed to get output config: {}", e))?;
-        let sc: StreamConfig = config.into();
-        return Ok((sc.sample_rate.0, sc.channels));
-    }
-    // Loopback only exists on Windows; elsewhere both sources probe the input.
-    #[cfg(not(target_os = "windows"))]
-    let _ = use_output;
-
-    let device = host
-        .default_input_device()
-        .ok_or("No input device available")?;
-    let config = device
-        .default_input_config()
-        .map_err(|e| format!("Failed to get input config: {}", e))?;
-    let sc: StreamConfig = config.into();
-    Ok((sc.sample_rate.0, sc.channels))
+/// A running capture that must stay alive on the `tapeit-audio` thread.
+enum LiveSource {
+    Cpal(Stream),
+    System(Box<dyn SystemAudioSource>),
 }
 
-fn build_mic_stream(
+impl LiveSource {
+    fn shutdown(self) {
+        match self {
+            LiveSource::Cpal(stream) => drop(stream),
+            LiveSource::System(mut src) => src.stop(),
+        }
+    }
+}
+
+/// Open one source's stream and its WAV writer thread.
+fn start_source(
     host: &cpal::Host,
-    samples: &Arc<Mutex<Vec<f32>>>,
+    source: Source,
+    path: PathBuf,
     is_paused: &Arc<AtomicBool>,
-) -> Result<Stream, String> {
+) -> Result<(LiveSource, JoinHandle<AudioTrack>), String> {
+    let (tx, rx) = mpsc::sync_channel::<Chunk>(CHUNK_QUEUE);
+    let dropped = Arc::new(AtomicU64::new(0));
+    let sink = ChunkSink {
+        tx,
+        paused: Arc::clone(is_paused),
+        dropped: Arc::clone(&dropped),
+    };
+
+    let (live, sample_rate, channels) = match source {
+        Source::Mic => {
+            let (stream, rate, ch) = start_mic(host, sink)?;
+            (LiveSource::Cpal(stream), rate, ch)
+        }
+        Source::System => {
+            let mut src = system::create()?;
+            let format = src.start(sink)?;
+            (LiveSource::System(src), format.sample_rate, format.channels)
+        }
+    };
+
+    let writer = WavStreamWriter::create(&path, sample_rate, channels)
+        .map_err(|e| format!("Failed to create {:?}: {}", path, e))
+        .and_then(|wav| {
+            std::thread::Builder::new()
+                .name(format!("tapeit-audio-writer-{}", source.tag()))
+                .spawn(move || run_writer(rx, wav, path, sample_rate, channels, dropped))
+                .map_err(|e| format!("Failed to spawn audio writer thread: {}", e))
+        });
+    let writer = match writer {
+        Ok(w) => w,
+        Err(e) => {
+            live.shutdown();
+            return Err(e);
+        }
+    };
+
+    log::info!(
+        "{} audio capture started: {} Hz, {} ch",
+        source.tag(),
+        sample_rate,
+        channels
+    );
+    Ok((live, writer))
+}
+
+/// Writer thread body: drain chunks until every sender is gone, then finalize.
+fn run_writer(
+    rx: Receiver<Chunk>,
+    mut wav: WavStreamWriter,
+    path: PathBuf,
+    sample_rate: u32,
+    channels: u16,
+    dropped: Arc<AtomicU64>,
+) -> AudioTrack {
+    let mut first_sample_at = None;
+    let mut write_failed = false;
+
+    for chunk in rx {
+        if first_sample_at.is_none() {
+            // The callback fires once the buffer is full, so its first sample
+            // was captured one buffer-length earlier.
+            let frames = chunk.samples.len() as f64 / channels.max(1) as f64;
+            let buffer_len = Duration::from_secs_f64(frames / sample_rate.max(1) as f64);
+            first_sample_at = Some(chunk.at.checked_sub(buffer_len).unwrap_or(chunk.at));
+        }
+        if write_failed {
+            continue; // keep draining so the callback never backs up
+        }
+        if let Err(e) = wav.write_f32(&chunk.samples) {
+            log::error!("Failed to write {:?}: {}", path, e);
+            write_failed = true;
+        }
+    }
+
+    let data_bytes = wav.data_bytes();
+    if let Err(e) = wav.finalize() {
+        log::error!("Failed to finalize {:?}: {}", path, e);
+    }
+    let dropped_chunks = dropped.load(Ordering::Relaxed);
+    if dropped_chunks > 0 {
+        log::warn!("{:?}: dropped {} audio chunks (writer too slow)", path, dropped_chunks);
+    }
+    log::info!("Audio track {:?}: {} bytes", path, data_bytes);
+
+    AudioTrack {
+        path,
+        sample_rate,
+        channels,
+        first_sample_at: if data_bytes > 0 { first_sample_at } else { None },
+        dropped_chunks,
+    }
+}
+
+/// What a capture callback needs to hand samples to its writer. Dropping the
+/// last `ChunkSink` of a source ends that source's writer thread.
+pub struct ChunkSink {
+    tx: SyncSender<Chunk>,
+    paused: Arc<AtomicBool>,
+    dropped: Arc<AtomicU64>,
+}
+
+impl ChunkSink {
+    /// True while the recording is paused; callers can skip converting data.
+    pub(crate) fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::Relaxed)
+    }
+
+    /// Queue interleaved samples for the writer. Never blocks: when the
+    /// writer lags the chunk is dropped and counted. Ignored while paused.
+    pub(crate) fn push(&self, samples: Vec<f32>) {
+        if samples.is_empty() || self.is_paused() {
+            return;
+        }
+        let chunk = Chunk {
+            at: Instant::now(),
+            samples,
+        };
+        if self.tx.try_send(chunk).is_err() {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+fn start_mic(host: &cpal::Host, sink: ChunkSink) -> Result<(Stream, u32, u16), String> {
     let device = host
         .default_input_device()
         .ok_or("No input device available")?;
     let supported = device
         .default_input_config()
         .map_err(|e| format!("Failed to get mic config: {}", e))?;
-    let config: StreamConfig = supported.clone().into();
-    build_stream(&device, &config, supported.sample_format(), samples, is_paused)
+    build_any(&device, &supported, sink)
 }
 
-fn build_system_audio_stream(
-    host: &cpal::Host,
-    samples: &Arc<Mutex<Vec<f32>>>,
-    is_paused: &Arc<AtomicBool>,
-) -> Result<Stream, String> {
-    #[cfg(target_os = "windows")]
-    {
-        // WASAPI loopback: use output device with its output config
-        let device = host
-            .default_output_device()
-            .ok_or("No output device for loopback")?;
-        let supported = device
-            .default_output_config()
-            .map_err(|e| format!("Failed to get loopback config: {}", e))?;
-        let config: StreamConfig = supported.clone().into();
-        build_stream(&device, &config, supported.sample_format(), samples, is_paused)
-    }
-
-    #[cfg(not(target_os = "windows"))]
-    {
-        // On macOS/Linux, fall back to default input (user must configure virtual audio routing)
-        build_mic_stream(host, samples, is_paused)
-    }
-}
-
-fn build_stream(
+/// Build and start an input stream in the device's native sample format.
+/// Returns the stream with its sample rate and channel count.
+pub(crate) fn build_any(
     device: &cpal::Device,
-    config: &StreamConfig,
-    sample_format: SampleFormat,
-    samples: &Arc<Mutex<Vec<f32>>>,
-    is_paused: &Arc<AtomicBool>,
-) -> Result<Stream, String> {
-    let samples = Arc::clone(samples);
-    let is_paused = Arc::clone(is_paused);
+    supported: &SupportedStreamConfig,
+    sink: ChunkSink,
+) -> Result<(Stream, u32, u16), String> {
+    let config: StreamConfig = supported.config();
+    let stream = match supported.sample_format() {
+        SampleFormat::I8 => build_input::<i8>(device, &config, sink),
+        SampleFormat::I16 => build_input::<i16>(device, &config, sink),
+        SampleFormat::I32 => build_input::<i32>(device, &config, sink),
+        SampleFormat::I64 => build_input::<i64>(device, &config, sink),
+        SampleFormat::U8 => build_input::<u8>(device, &config, sink),
+        SampleFormat::U16 => build_input::<u16>(device, &config, sink),
+        SampleFormat::U32 => build_input::<u32>(device, &config, sink),
+        SampleFormat::U64 => build_input::<u64>(device, &config, sink),
+        SampleFormat::F32 => build_input::<f32>(device, &config, sink),
+        SampleFormat::F64 => build_input::<f64>(device, &config, sink),
+        other => Err(format!("Unsupported sample format: {:?}", other)),
+    }?;
+    Ok((stream, config.sample_rate.0, config.channels))
+}
 
-    let stream = match sample_format {
-        SampleFormat::F32 => device
-            .build_input_stream(
-                config,
-                move |data: &[f32], _| {
-                    if !is_paused.load(Ordering::Relaxed) {
-                        samples.lock().unwrap().extend_from_slice(data);
-                    }
-                },
-                |err| log::error!("Audio stream error: {}", err),
-                None,
-            )
-            .map_err(|e| format!("Failed to build stream: {}", e))?,
-        SampleFormat::I16 => {
-            let samples = Arc::clone(&samples);
-            let is_paused = Arc::clone(&is_paused);
-            device
-                .build_input_stream(
-                    config,
-                    move |data: &[i16], _| {
-                        if !is_paused.load(Ordering::Relaxed) {
-                            let float_samples: Vec<f32> =
-                                data.iter().map(|&s| s as f32 / i16::MAX as f32).collect();
-                            samples.lock().unwrap().extend_from_slice(&float_samples);
-                        }
-                    },
-                    |err| log::error!("Audio stream error: {}", err),
-                    None,
-                )
-                .map_err(|e| format!("Failed to build stream: {}", e))?
-        }
-        _ => return Err(format!("Unsupported sample format: {:?}", sample_format)),
-    };
+fn build_input<T>(device: &cpal::Device, config: &StreamConfig, sink: ChunkSink) -> Result<Stream, String>
+where
+    T: SizedSample + Sample + 'static,
+    f32: FromSample<T>,
+{
+    let stream = device
+        .build_input_stream(
+            config,
+            move |data: &[T], _: &cpal::InputCallbackInfo| {
+                if data.is_empty() || sink.is_paused() {
+                    return;
+                }
+                // Real-time thread: `push` never blocks.
+                sink.push(data.iter().map(|&s| f32::from_sample(s)).collect());
+            },
+            |err| log::error!("Audio stream error: {}", err),
+            None,
+        )
+        .map_err(|e| format!("Failed to build stream: {}", e))?;
 
     stream
         .play()
         .map_err(|e| format!("Failed to start audio stream: {}", e))?;
-
     Ok(stream)
 }

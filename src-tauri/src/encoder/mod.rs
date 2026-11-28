@@ -1,3 +1,3 @@
 mod video;
 
-pub use video::{StreamingEncoder, VideoEncoder};
+pub use video::{mux, StreamingEncoder};

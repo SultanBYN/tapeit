@@ -9,7 +9,6 @@ src-tauri/target/
 pnpm-lock.yaml
 
 # IDE
-.vscode/
 .idea/
 *.swp
 *.swo
@@ -21,8 +20,6 @@ desktop.ini
 ehthumbs.db
 
 # Environment
-.env
-.env.*
 
 # Logs
 *.log
@@ -37,3 +34,7 @@ WixTools/
 
 # Rust installer
 rustup-init.exe
+
+# FFmpeg sidecars (fetched by scripts/fetch-ffmpeg.*, never committed)
+src-tauri/binaries/
+config.bat

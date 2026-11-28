@@ -1,0 +1,132 @@
+name: Release
+
+# Builds installers for every OS and attaches them to a *draft* GitHub
+# release (tag v<version>). Publish the draft by hand after QA
+# (docs/testing/phase1-qa.md).
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  # One draft for all matrix jobs; letting each build create it races into
+  # duplicate drafts.
+  create-release:
+    runs-on: ubuntu-24.04
+    outputs:
+      release_id: ${{ steps.release.outputs.id }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Create or reuse draft release
+        id: release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          version=$(jq -r .version src-tauri/tauri.conf.json)
+          tag="v$version"
+          if [ "${GITHUB_REF_TYPE}" = tag ] && [ "${GITHUB_REF_NAME}" != "$tag" ]; then
+            echo "::error::Tag ${GITHUB_REF_NAME} does not match tauri.conf.json version $version"
+            exit 1
+          fi
+          id=$(gh api "repos/$GITHUB_REPOSITORY/releases" --paginate --jq ".[] | select(.tag_name == \"$tag\" and .draft) | .id" | head -n1)
+          if [ -z "$id" ]; then
+            gh release create "$tag" --draft --target "$GITHUB_SHA" --title "Tapeit $tag" --notes "$(cat <<'NOTES'
+          Draft built by release.yml. Run docs/testing/phase1-qa.md before publishing.
+
+          Installers bundle FFmpeg (GPLv3, includes libx264); see the README's License section.
+          NOTES
+          )"
+            id=$(gh api "repos/$GITHUB_REPOSITORY/releases" --jq ".[] | select(.tag_name == \"$tag\" and .draft) | .id" | head -n1)
+          fi
+          echo "Draft release $tag: id $id"
+          echo "id=$id" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: create-release
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest # msi + nsis
+            target: x86_64-pc-windows-msvc
+          - os: macos-latest # Apple Silicon dmg
+            target: aarch64-apple-darwin
+          # Intel dmg, cross-compiled: the macos-13 (Intel) runner is retired.
+          - os: macos-latest
+            target: x86_64-apple-darwin
+          # deb + AppImage. 22.04 can't build libspa 0.8 (see
+          # docs/plans/phase1-completion/01-baseline-and-ci.md).
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+          key: ${{ matrix.target }}
+
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev \
+            librsvg2-dev libpipewire-0.3-dev libpulse-dev libasound2-dev libclang-dev libxdo-dev
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Fetch FFmpeg sidecar
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/fetch-ffmpeg.ps1 -Target ${{ matrix.target }}
+
+      - name: Fetch FFmpeg sidecar
+        if: runner.os != 'Windows'
+        run: bash scripts/fetch-ffmpeg.sh ${{ matrix.target }}
+
+      - name: Build and upload to draft release
+        id: tauri
+        uses: tauri-apps/tauri-action@v0.6.2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          releaseId: ${{ needs.create-release.outputs.release_id }}
+          args: --target ${{ matrix.target }}
+
+      - name: Log installer sizes
+        if: always() && steps.tauri.outputs.artifactPaths
+        shell: bash
+        env:
+          ARTIFACT_PATHS: ${{ steps.tauri.outputs.artifactPaths }}
+        run: |
+          node -e '
+            const fs = require("fs"), path = require("path");
+            const size = (p) => fs.statSync(p).isDirectory()
+              ? fs.readdirSync(p).reduce((n, f) => n + size(path.join(p, f)), 0)
+              : fs.statSync(p).size;
+            const rows = JSON.parse(process.env.ARTIFACT_PATHS)
+              .filter((p) => fs.existsSync(p))
+              .map((p) => `| ${path.basename(p)} | ${(size(p) / 1048576).toFixed(1)} MB |`);
+            const out = ["### ${{ matrix.target }}", "", "| Artifact | Size |", "|---|---|", ...rows, ""].join("\n");
+            console.log(out);
+            fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, out + "\n");
+          '
