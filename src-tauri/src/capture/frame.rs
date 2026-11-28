@@ -84,7 +84,7 @@ impl RawFrame {
         }
 
         if data.len() > packed {
-            if data.len() % rows == 0 {
+            if data.len().is_multiple_of(rows) {
                 let stride = data.len() / rows;
                 log_padding_once(|| {
                     format!(

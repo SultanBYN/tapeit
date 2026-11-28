@@ -143,7 +143,7 @@ pub fn start_audio_capture(
             while !stop_clone.load(Ordering::Relaxed) {
                 std::thread::sleep(std::time::Duration::from_millis(50));
                 log_counter += 1;
-                if log_counter % 40 == 0 {
+                if log_counter.is_multiple_of(40) {
                     let sys_count = sys_for_log.lock().unwrap().len();
                     let mic_count = mic_for_log.lock().unwrap().len();
                     log::info!("Audio samples - system: {}, mic: {}", sys_count, mic_count);
