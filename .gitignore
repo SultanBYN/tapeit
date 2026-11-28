@@ -34,3 +34,6 @@ WixTools/
 
 # Claude Code memory
 .claude/
+
+# Rust installer
+rustup-init.exe

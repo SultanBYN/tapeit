@@ -181,6 +181,9 @@ fn probe_audio_config(host: &cpal::Host, use_output: bool) -> Result<(u32, u16),
         let sc: StreamConfig = config.into();
         return Ok((sc.sample_rate.0, sc.channels));
     }
+    // Loopback only exists on Windows; elsewhere both sources probe the input.
+    #[cfg(not(target_os = "windows"))]
+    let _ = use_output;
 
     let device = host
         .default_input_device()
@@ -222,7 +225,7 @@ fn build_system_audio_stream(
             .default_output_config()
             .map_err(|e| format!("Failed to get loopback config: {}", e))?;
         let config: StreamConfig = supported.clone().into();
-        return build_stream(&device, &config, supported.sample_format(), samples, is_paused);
+        build_stream(&device, &config, supported.sample_format(), samples, is_paused)
     }
 
     #[cfg(not(target_os = "windows"))]

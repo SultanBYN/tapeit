@@ -4,7 +4,6 @@ use std::sync::{Arc, Mutex};
 
 use scap::{
     capturer::{Capturer, Options, Resolution},
-    frame::Frame,
     Target,
 };
 use serde::{Deserialize, Serialize};
@@ -14,6 +13,17 @@ use tauri::{AppHandle, Emitter};
 
 use crate::audio::{AudioData, AudioHandle, mix_and_trim, start_audio_capture};
 use crate::encoder::{StreamingEncoder, VideoEncoder};
+
+use super::frame::RawFrame;
+use super::pacer::FramePacer;
+
+/// Write `frame` to the encoder `slots` times. Stops at the first error.
+fn write_slots(encoder: &mut StreamingEncoder, frame: &RawFrame, slots: u64) -> Result<(), String> {
+    for _ in 0..slots {
+        encoder.write_frame(frame)?;
+    }
+    Ok(())
+}
 
 /// Wrapper to send scap Options across threads.
 /// SAFETY: Options contains Target which holds HWND/HMONITOR raw pointers.
@@ -42,6 +52,12 @@ pub struct ScreenRecorder {
     stop_flag: Option<Arc<AtomicBool>>,
     audio_handle: Option<AudioHandle>,
     last_error: Arc<Mutex<Option<String>>>,
+}
+
+impl Default for ScreenRecorder {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl ScreenRecorder {
@@ -151,7 +167,7 @@ impl ScreenRecorder {
                 // encode loop can poll the stop flag on a timeout and always stop
                 // promptly. The bound applies natural backpressure so frames are
                 // not accumulated in memory.
-                let (frame_tx, frame_rx) = mpsc::sync_channel::<Frame>(8);
+                let (frame_tx, frame_rx) = mpsc::sync_channel::<RawFrame>(8);
                 let reader_stop = Arc::clone(&stop_flag);
                 let reader_paused = Arc::clone(&is_paused);
                 let reader_err = Arc::clone(&last_error);
@@ -176,6 +192,16 @@ impl ScreenRecorder {
                                     if reader_paused.load(Ordering::Relaxed) {
                                         continue;
                                     }
+                                    // Normalize pixel layout / strip row padding
+                                    // here, off the encode thread.
+                                    let frame = match RawFrame::try_from(frame) {
+                                        Ok(f) => f,
+                                        Err(e) => {
+                                            log::error!("Capture frame rejected: {}", e);
+                                            *reader_err.lock().unwrap() = Some(e);
+                                            break;
+                                        }
+                                    };
                                     if frame_tx.send(frame).is_err() {
                                         break; // encode loop has gone away
                                     }
@@ -220,17 +246,20 @@ impl ScreenRecorder {
                     }
                 };
 
-                let (width, height) = match &first_frame {
-                    Frame::BGRA(f) => (f.width as u32, f.height as u32),
-                    _ => {
-                        set_error("Unexpected frame format".into());
-                        stop_flag.store(true, Ordering::Relaxed);
-                        return;
-                    }
-                };
+                let (width, height, format) =
+                    (first_frame.width, first_frame.height, first_frame.format);
+                log::info!(
+                    "Capture started: {}x{} {:?} @ {} fps",
+                    width,
+                    height,
+                    format,
+                    fps
+                );
 
-                // Record when video capture actually starts (for audio sync)
-                let video_start_instant = std::time::Instant::now();
+                // The pacer's start is t = 0 of the output video; audio sync
+                // is measured against the same instant.
+                let mut pacer = FramePacer::new(fps);
+                let video_start_instant = pacer.start();
 
                 // Start FFmpeg process for real-time encoding
                 let has_audio = audio_sys_buf.is_some() || audio_mic_buf.is_some();
@@ -241,41 +270,85 @@ impl ScreenRecorder {
                     output_path.clone()
                 };
 
-                let mut encoder = match StreamingEncoder::start(&video_output, width, height, fps) {
-                    Ok(e) => e,
-                    Err(e) => {
-                        set_error(format!("Failed to start encoder: {}", e));
-                        stop_flag.store(true, Ordering::Relaxed);
-                        return;
-                    }
-                };
+                let mut encoder =
+                    match StreamingEncoder::start(&video_output, width, height, fps, format) {
+                        Ok(e) => e,
+                        Err(e) => {
+                            set_error(format!("Failed to start encoder: {}", e));
+                            stop_flag.store(true, Ordering::Relaxed);
+                            return;
+                        }
+                    };
 
                 // Write the first frame
-                if let Err(e) = encoder.write_frame(&first_frame) {
+                if let Err(e) = write_slots(&mut encoder, &first_frame, pacer.slots_for_now()) {
                     log::error!("Failed to write first frame: {}", e);
                 }
-                drop(first_frame); // Free memory immediately
+
+                // Most recent frame, re-written to fill gaps when the backend
+                // delivers nothing (static screen) so the output stays CFR.
+                // This is the only frame we hold: no accumulation.
+                let mut last_frame = first_frame;
+                let mut was_paused = false;
+                let mut warned_shape_change = false;
+                let tick = Duration::from_millis((1000 / fps.max(1)).max(1) as u64);
 
                 // Main encode loop — pull frames from the reader and stream them
-                // to FFmpeg. The timeout guarantees we re-check the stop flag
-                // even when no new frames are arriving.
+                // to FFmpeg, paced to wall clock. The timeout guarantees we
+                // re-check the stop flag (and fill gaps) even when no new
+                // frames are arriving.
                 loop {
                     if stop_flag.load(Ordering::Relaxed) {
                         break;
                     }
 
-                    match frame_rx.recv_timeout(Duration::from_millis(100)) {
-                        Ok(frame) => {
-                            if let Err(e) = encoder.write_frame(&frame) {
-                                log::error!("Frame write error: {}", e);
-                                break;
-                            }
-                            // Frame is dropped here — no memory accumulation
+                    let paused = is_paused.load(Ordering::Relaxed);
+                    if paused != was_paused {
+                        if paused {
+                            pacer.pause();
+                        } else {
+                            pacer.resume();
                         }
-                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                        was_paused = paused;
+                    }
+
+                    match frame_rx.recv_timeout(tick) {
+                        Ok(frame) => {
+                            if frame.same_shape(&last_frame) {
+                                last_frame = frame;
+                            } else if !warned_shape_change {
+                                // Window resized / display mode changed. We can't
+                                // change the FFmpeg input size mid-stream, so keep
+                                // duplicating the last good frame instead.
+                                log::warn!(
+                                    "Capture changed to {}x{} {:?} (recording is {}x{} {:?});                                      dropping mismatched frames",
+                                    frame.width,
+                                    frame.height,
+                                    frame.format,
+                                    width,
+                                    height,
+                                    format
+                                );
+                                warned_shape_change = true;
+                            }
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => {}
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     }
+
+                    // 0 while paused or ahead of schedule; >1 to fill a gap.
+                    let slots = pacer.slots_for_now();
+                    if let Err(e) = write_slots(&mut encoder, &last_frame, slots) {
+                        log::error!("Frame write error: {}", e);
+                        break;
+                    }
                 }
+                drop(last_frame);
+                log::info!(
+                    "Paced {} frames ({:.2}s of video)",
+                    pacer.frames_written(),
+                    pacer.duration().as_secs_f64()
+                );
 
                 // Signal the reader to stop and unblock it if it is parked on a
                 // full channel. We intentionally do not join it here: if the
@@ -291,7 +364,12 @@ impl ScreenRecorder {
                 log::info!("Finalizing encoding to {:?}", output_path);
 
                 match encoder.finish() {
-                    Ok(_) => log::info!("Video encoded successfully"),
+                    Ok(v) => log::info!(
+                        "Video encoded to {:?}: {} frames, {:.2}s",
+                        v.path,
+                        v.frames,
+                        v.duration.as_secs_f64()
+                    ),
                     Err(e) => {
                         log::error!("Encoding failed: {:?}", e);
                         *state.lock().unwrap() = RecordingState::Idle;

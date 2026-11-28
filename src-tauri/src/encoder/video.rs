@@ -3,20 +3,84 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use crate::audio::AudioData;
+use crate::capture::{PixelFormat, RawFrame};
 
-/// A streaming encoder that pipes frames to FFmpeg in real-time.
+/// Summary of a finished streaming encode.
+#[derive(Debug, Clone)]
+pub struct EncodedVideo {
+    pub path: PathBuf,
+    pub frames: u64,
+    pub duration: Duration,
+}
+
+/// A streaming encoder that pipes raw frames to FFmpeg in real-time.
 pub struct StreamingEncoder {
     child: Child,
     output_path: PathBuf,
+    fps: u32,
+    format: PixelFormat,
+    width: u32,
+    height: u32,
+    frames_written: u64,
     /// Background thread that continuously drains FFmpeg's stderr.
     stderr_thread: Option<JoinHandle<Vec<u8>>>,
 }
 
+/// Pads odd dimensions up to even ones; libx264 yuv420p rejects odd sizes.
+const EVEN_PAD_FILTER: &str = "pad=ceil(iw/2)*2:ceil(ih/2)*2";
+
 impl StreamingEncoder {
-    /// Start an FFmpeg process ready to receive raw BGRA frames on stdin.
-    pub fn start(output_path: &Path, width: u32, height: u32, fps: u32) -> Result<Self, String> {
+    /// Build the FFmpeg argument list for a rawvideo → H.264 MP4 encode.
+    fn ffmpeg_args(
+        output_path: &Path,
+        width: u32,
+        height: u32,
+        fps: u32,
+        format: PixelFormat,
+    ) -> Vec<String> {
+        [
+            "-hide_banner",
+            "-y",
+            "-f",
+            "rawvideo",
+            "-pixel_format",
+            format.ffmpeg_name(),
+            "-video_size",
+            &format!("{}x{}", width, height),
+            "-framerate",
+            &fps.to_string(),
+            "-i",
+            "pipe:0",
+            "-vf",
+            EVEN_PAD_FILTER,
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-crf",
+            "23",
+            "-pix_fmt",
+            "yuv420p",
+            output_path.to_str().unwrap_or("output.mp4"),
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect()
+    }
+
+    /// Start an FFmpeg process ready to receive raw `format` frames on stdin.
+    pub fn start(
+        output_path: &Path,
+        width: u32,
+        height: u32,
+        fps: u32,
+        format: PixelFormat,
+    ) -> Result<Self, String> {
+        let fps = fps.max(1);
+
         // Ensure output directory exists
         if let Some(parent) = output_path.parent() {
             std::fs::create_dir_all(parent)
@@ -24,20 +88,7 @@ impl StreamingEncoder {
         }
 
         let mut child = Command::new("ffmpeg")
-            .args([
-                "-hide_banner",
-                "-y",
-                "-f", "rawvideo",
-                "-pixel_format", "bgra",
-                "-video_size", &format!("{}x{}", width, height),
-                "-framerate", &fps.to_string(),
-                "-i", "pipe:0",
-                "-c:v", "libx264",
-                "-preset", "ultrafast",
-                "-crf", "23",
-                "-pix_fmt", "yuv420p",
-                output_path.to_str().unwrap_or("output.mp4"),
-            ])
+            .args(Self::ffmpeg_args(output_path, width, height, fps, format))
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -64,24 +115,35 @@ impl StreamingEncoder {
         Ok(Self {
             child,
             output_path: output_path.to_path_buf(),
+            fps,
+            format,
+            width,
+            height,
+            frames_written: 0,
             stderr_thread,
         })
     }
 
     /// Write a single frame to the FFmpeg process.
-    pub fn write_frame(&mut self, frame: &Frame) -> Result<(), String> {
-        let data = match frame {
-            Frame::BGRA(f) => &f.data,
-            _ => return Err("Unexpected frame format (expected BGRA)".into()),
-        };
-        if let Some(stdin) = self.child.stdin.as_mut() {
-            stdin.write_all(data).map_err(|e| format!("FFmpeg write error: {}", e))?;
+    pub fn write_frame(&mut self, frame: &RawFrame) -> Result<(), String> {
+        if frame.format != self.format || frame.width != self.width || frame.height != self.height
+        {
+            return Err(format!(
+                "Frame shape changed: got {}x{} {:?}, encoder expects {}x{} {:?}",
+                frame.width, frame.height, frame.format, self.width, self.height, self.format
+            ));
         }
+        let stdin = self.child.stdin.as_mut().ok_or("FFmpeg stdin is closed")?;
+        stdin
+            .write_all(&frame.data)
+            .map_err(|e| format!("FFmpeg write error: {}", e))?;
+        self.frames_written += 1;
         Ok(())
     }
 
-    /// Close stdin and wait for FFmpeg to finish. Returns the output path on success.
-    pub fn finish(mut self) -> Result<PathBuf, String> {
+    /// Close stdin and wait for FFmpeg to finish.
+    /// Returns the output path and the duration of video written.
+    pub fn finish(mut self) -> Result<EncodedVideo, String> {
         // Close stdin to signal end of input
         drop(self.child.stdin.take());
 
@@ -100,7 +162,11 @@ impl StreamingEncoder {
             .unwrap_or_default();
 
         if status.success() {
-            Ok(self.output_path)
+            Ok(EncodedVideo {
+                path: self.output_path,
+                frames: self.frames_written,
+                duration: Duration::from_secs_f64(self.frames_written as f64 / self.fps as f64),
+            })
         } else {
             Err(format!("FFmpeg failed: {}", stderr))
         }
@@ -148,6 +214,8 @@ impl VideoEncoder {
     }
 
     /// Encode a sequence of captured frames (with optional audio) to an MP4 file.
+    /// Legacy path, unused; removed in Phase 3.
+    #[allow(dead_code)]
     pub fn encode_frames(
         frames: &[Frame],
         output_path: &Path,
@@ -163,7 +231,7 @@ impl VideoEncoder {
             frames.len(),
             fps,
             output_path,
-            audio.map_or(false, |a| !a.is_empty())
+            audio.is_some_and(|a| !a.is_empty())
         );
 
         Self::encode_with_ffmpeg_cli(frames, output_path, fps, audio)
@@ -327,5 +395,29 @@ impl VideoEncoder {
             Frame::BGRA(bgra_frame) => Some(&bgra_frame.data),
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ffmpeg_args_use_pixel_format_and_pad_filter() {
+        let args = StreamingEncoder::ffmpeg_args(
+            Path::new("out.mp4"),
+            1919,
+            1081,
+            30,
+            PixelFormat::Xbgr,
+        );
+        let pos = |flag: &str| args.iter().position(|a| a == flag).unwrap();
+        assert_eq!(args[pos("-pixel_format") + 1], "0bgr");
+        assert_eq!(args[pos("-video_size") + 1], "1919x1081");
+        assert_eq!(args[pos("-framerate") + 1], "30");
+        assert_eq!(args[pos("-vf") + 1], EVEN_PAD_FILTER);
+        // The filter must come after the input, before the output.
+        assert!(pos("-i") < pos("-vf"));
+        assert_eq!(args.last().unwrap(), "out.mp4");
     }
 }

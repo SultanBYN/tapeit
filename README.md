@@ -47,6 +47,7 @@ cargo tauri dev
 
 # Build for production
 cargo tauri build
+npx @tauri-apps/cli build
 ```
 
 ## Project Structure
