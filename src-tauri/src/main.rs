@@ -9,8 +9,9 @@ mod utils;
 
 use capture::{RecordingState as RecState, ScreenRecorder};
 use commands::{
-    get_capture_sources, get_last_error, get_recording_state, pause_recording, resume_recording,
-    start_recording, stop_recording, RecorderState,
+    check_ffmpeg, get_audio_capabilities, get_capture_sources, get_elapsed_ms, get_last_error,
+    get_recording_state, pause_recording, resume_recording, start_recording, stop_recording,
+    take_screenshot, RecorderState,
 };
 use tauri::{Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
 
@@ -26,18 +27,22 @@ fn show_overlay(app: tauri::AppHandle) -> Result<(), String> {
     // bridge injected, which breaks invoke() from the overlay.
     let overlay_url = WebviewUrl::App("overlay.html".into());
 
-    WebviewWindowBuilder::new(&app, "overlay", overlay_url)
+    let builder = WebviewWindowBuilder::new(&app, "overlay", overlay_url)
         .title("Tapeit - Recording")
         .inner_size(280.0, 56.0)
         .resizable(false)
         .decorations(false)
-        .transparent(false)
         .always_on_top(true)
         .skip_taskbar(true)
         .shadow(false)
-        .position(20.0, 20.0)
-        .build()
-        .map_err(|e| e.to_string())?;
+        .position(20.0, 20.0);
+
+    // `transparent()` is gated behind Tauri's `macos-private-api` feature on
+    // macOS. We pass `false` (the default) anyway, so only set it elsewhere.
+    #[cfg(not(target_os = "macos"))]
+    let builder = builder.transparent(false);
+
+    builder.build().map_err(|e| e.to_string())?;
 
     Ok(())
 }
@@ -80,81 +85,95 @@ fn main() {
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .manage(RecorderState(std::sync::Mutex::new(ScreenRecorder::new())))
         .setup(|app| {
-            use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut};
+            use tauri_plugin_global_shortcut::{
+                Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState,
+            };
+            let ctrl_shift = Some(Modifiers::CONTROL | Modifiers::SHIFT);
 
-            // Ctrl+Shift+R — stop recording
-            let stop_shortcut = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyR);
-            let stop_handle = app.handle().clone();
-
-            app.global_shortcut().on_shortcut(stop_shortcut, move |_app, _shortcut, _event| {
-                let state = stop_handle.state::<RecorderState>();
-                let recorder = state.0.lock().unwrap();
-                let current = recorder.state();
-                drop(recorder);
+            // Ctrl+Shift+R — toggle recording. Starting needs the UI's
+            // config (source, fps, audio...), so the main window starts it.
+            let rec_handle = app.handle().clone();
+            app.global_shortcut().on_shortcut(Shortcut::new(ctrl_shift, Code::KeyR), move |_app, _shortcut, event| {
+                if event.state != ShortcutState::Pressed {
+                    return;
+                }
+                let state = rec_handle.state::<RecorderState>();
+                let current = state.0.lock().unwrap().state();
 
                 match current {
+                    RecState::Idle => {
+                        log::info!("Global shortcut: requesting recording start");
+                        let _ = rec_handle.emit_to("main", "shortcut-start-requested", ());
+                    }
                     RecState::Recording | RecState::Paused => {
                         log::info!("Global shortcut: stopping recording");
-                        let mut recorder = state.0.lock().unwrap();
-                        if let Err(e) = recorder.stop() {
+                        let result = state.0.lock().unwrap().stop();
+                        if let Err(e) = result {
                             log::error!("Shortcut stop failed: {}", e);
                             return;
                         }
-                        drop(recorder);
-
-                        // Notify frontend — state transitions to "encoding"
-                        let _ = stop_handle.emit("recording-stopped", ());
-                        // Close overlay and restore main window
-                        if let Some(overlay) = stop_handle.get_webview_window("overlay") {
+                        // The capture thread emits recording-state (Encoding)
+                        // and recording-saved. Close overlay, restore main.
+                        if let Some(overlay) = rec_handle.get_webview_window("overlay") {
                             let _ = overlay.close();
                         }
-                        if let Some(main_win) = stop_handle.get_webview_window("main") {
+                        if let Some(main_win) = rec_handle.get_webview_window("main") {
                             let _ = main_win.unminimize();
                             let _ = main_win.set_focus();
                         }
                     }
-                    _ => {
-                        log::info!("Global shortcut: not recording, ignoring");
+                    RecState::Encoding => {
+                        log::info!("Global shortcut: encoding in progress, ignoring");
                     }
                 }
             }).map_err(|e| Box::new(e) as Box<dyn std::error::Error>)?;
 
             // Ctrl+Shift+P — toggle pause/resume
-            let pause_shortcut = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyP);
             let pause_handle = app.handle().clone();
-
-            app.global_shortcut().on_shortcut(pause_shortcut, move |_app, _shortcut, _event| {
+            app.global_shortcut().on_shortcut(Shortcut::new(ctrl_shift, Code::KeyP), move |_app, _shortcut, event| {
+                if event.state != ShortcutState::Pressed {
+                    return;
+                }
                 let state = pause_handle.state::<RecorderState>();
-                let recorder = state.0.lock().unwrap();
-                let current = recorder.state();
-                drop(recorder);
+                let (current, control) = {
+                    let recorder = state.0.lock().unwrap();
+                    (recorder.state(), recorder.control())
+                };
 
-                match current {
+                // RecorderControl emits recording-state; the lock is released.
+                let result = match current {
                     RecState::Recording => {
                         log::info!("Global shortcut: pausing recording");
-                        let recorder = state.0.lock().unwrap();
-                        if let Err(e) = recorder.pause() {
-                            log::error!("Shortcut pause failed: {}", e);
-                            return;
-                        }
-                        let _ = pause_handle.emit("recording-paused", ());
+                        control.pause()
                     }
                     RecState::Paused => {
                         log::info!("Global shortcut: resuming recording");
-                        let recorder = state.0.lock().unwrap();
-                        if let Err(e) = recorder.resume() {
-                            log::error!("Shortcut resume failed: {}", e);
-                            return;
-                        }
-                        let _ = pause_handle.emit("recording-resumed", ());
+                        control.resume()
                     }
                     _ => {
                         log::info!("Global shortcut: not recording, ignoring pause");
+                        Ok(())
                     }
+                };
+                if let Err(e) = result {
+                    log::error!("Shortcut pause/resume failed: {}", e);
                 }
             }).map_err(|e| Box::new(e) as Box<dyn std::error::Error>)?;
 
-            log::info!("Tapeit started (Ctrl+Shift+R=stop, Ctrl+Shift+P=pause)");
+            // Ctrl+Shift+S — screenshot of the source selected in the main window.
+            let shot_handle = app.handle().clone();
+            app.global_shortcut().on_shortcut(Shortcut::new(ctrl_shift, Code::KeyS), move |_app, _shortcut, event| {
+                if event.state != ShortcutState::Pressed {
+                    return;
+                }
+                log::info!("Global shortcut: requesting screenshot");
+                let _ = shot_handle.emit_to("main", "shortcut-screenshot-requested", ());
+            }).map_err(|e| Box::new(e) as Box<dyn std::error::Error>)?;
+
+            // Resolve (and log) the FFmpeg path once at startup.
+            log::info!("FFmpeg path: {}", utils::ffmpeg::ffmpeg_path().display());
+
+            log::info!("Tapeit started (Ctrl+Shift+R=record/stop, Ctrl+Shift+P=pause, Ctrl+Shift+S=screenshot)");
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -163,8 +182,12 @@ fn main() {
             pause_recording,
             resume_recording,
             get_recording_state,
+            get_elapsed_ms,
             get_last_error,
+            take_screenshot,
             get_capture_sources,
+            get_audio_capabilities,
+            check_ffmpeg,
             show_overlay,
             hide_overlay,
             minimize_main,

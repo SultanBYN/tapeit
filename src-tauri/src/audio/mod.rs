@@ -1,3 +1,5 @@
 mod capture;
+pub mod system;
+mod wav;
 
-pub use capture::{AudioData, AudioHandle, mix_and_trim, start_audio_capture};
+pub use capture::{start_audio_capture, AudioHandle, AudioTrack};

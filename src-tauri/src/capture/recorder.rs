@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -11,11 +11,35 @@ use std::sync::mpsc;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter};
 
-use crate::audio::{AudioData, AudioHandle, mix_and_trim, start_audio_capture};
-use crate::encoder::{StreamingEncoder, VideoEncoder};
+use crate::audio::{start_audio_capture, AudioHandle, AudioTrack};
+use crate::encoder::{mux, StreamingEncoder};
 
 use super::frame::RawFrame;
-use super::pacer::FramePacer;
+use super::pacer::{ActiveClock, FramePacer};
+
+/// Stop audio (if any) and delete its temp WAVs without muxing.
+fn discard_audio(audio: Option<AudioHandle>) {
+    if let Some(audio) = audio {
+        remove_tracks(&audio.stop_and_finalize());
+    }
+}
+
+fn remove_tracks(tracks: &[AudioTrack]) {
+    for t in tracks {
+        if let Err(e) = std::fs::remove_file(&t.path) {
+            log::warn!("Failed to remove temp audio {:?}: {}", t.path, e);
+        }
+    }
+}
+
+/// Move the video-only temp file into place as the final output.
+fn save_video_only(video_tmp: &Path, output: &Path) {
+    // A failed mux may have left a partial output; rename won't overwrite on Windows.
+    let _ = std::fs::remove_file(output);
+    if let Err(e) = std::fs::rename(video_tmp, output) {
+        log::error!("Failed to move {:?} to {:?}: {}", video_tmp, output, e);
+    }
+}
 
 /// Write `frame` to the encoder `slots` times. Stops at the first error.
 fn write_slots(encoder: &mut StreamingEncoder, frame: &RawFrame, slots: u64) -> Result<(), String> {
@@ -28,17 +52,15 @@ fn write_slots(encoder: &mut StreamingEncoder, frame: &RawFrame, slots: u64) -> 
 /// Wrapper to send scap Options across threads.
 /// SAFETY: Options contains Target which holds HWND/HMONITOR raw pointers.
 /// These are process-wide handles on Windows, valid from any thread.
-struct SendOptions(Options);
+pub(super) struct SendOptions(pub(super) Options);
 unsafe impl Send for SendOptions {}
 impl SendOptions {
-    fn into_inner(self) -> Options { self.0 }
+    pub(super) fn into_inner(self) -> Options {
+        self.0
+    }
 }
 
-/// Wrapper to send AppHandle across threads (it's Send but we need to be explicit).
-struct SendAppHandle(AppHandle);
-unsafe impl Send for SendAppHandle {}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 pub enum RecordingState {
     Idle,
     Recording,
@@ -46,12 +68,104 @@ pub enum RecordingState {
     Encoding,
 }
 
+/// Payload of the `recording-state` event.
+#[derive(Clone, Serialize)]
+struct StatePayload {
+    state: RecordingState,
+}
+
+/// Payload of the `recording-failed` event.
+#[derive(Clone, Serialize)]
+struct FailedPayload {
+    message: String,
+}
+
+fn emit_state(app: &AppHandle, s: RecordingState) {
+    if let Err(e) = app.emit("recording-state", StatePayload { state: s }) {
+        log::warn!("Failed to emit recording-state {:?}: {}", s, e);
+    }
+}
+
+/// Update the state and notify every window. The state lock is released
+/// before emitting.
+fn set_state(state: &Mutex<RecordingState>, app: &AppHandle, s: RecordingState) {
+    *state.lock().unwrap() = s;
+    emit_state(app, s);
+}
+
+/// Record `msg` as the last error, emit `recording-failed`, and go `Idle`.
+fn fail(
+    state: &Mutex<RecordingState>,
+    last_error: &Mutex<Option<String>>,
+    app: &AppHandle,
+    msg: String,
+) {
+    log::error!("{}", msg);
+    *last_error.lock().unwrap() = Some(msg.clone());
+    if let Err(e) = app.emit("recording-failed", FailedPayload { message: msg }) {
+        log::warn!("Failed to emit recording-failed: {}", e);
+    }
+    set_state(state, app, RecordingState::Idle);
+}
+
+/// Cheap, cloneable handle for pause/resume. Callers take it out of the
+/// `RecorderState` mutex and drop that lock before calling, so no global
+/// lock is held while events are emitted.
+#[derive(Clone)]
+pub struct RecorderControl {
+    state: Arc<Mutex<RecordingState>>,
+    is_paused: Arc<AtomicBool>,
+    clock: Arc<Mutex<Option<ActiveClock>>>,
+    app: Option<AppHandle>,
+}
+
+impl RecorderControl {
+    pub fn pause(&self) -> Result<(), String> {
+        self.transition(RecordingState::Recording, RecordingState::Paused, "Not recording")
+    }
+
+    pub fn resume(&self) -> Result<(), String> {
+        self.transition(RecordingState::Paused, RecordingState::Recording, "Not paused")
+    }
+
+    fn transition(
+        &self,
+        from: RecordingState,
+        to: RecordingState,
+        err: &str,
+    ) -> Result<(), String> {
+        {
+            // Check-and-set under one lock so concurrent callers can't both win.
+            let mut s = self.state.lock().unwrap();
+            if *s != from {
+                return Err(err.into());
+            }
+            let paused = to == RecordingState::Paused;
+            self.is_paused.store(paused, Ordering::Relaxed);
+            if let Some(clock) = self.clock.lock().unwrap().as_mut() {
+                if paused {
+                    clock.pause();
+                } else {
+                    clock.resume();
+                }
+            }
+            *s = to;
+        }
+        if let Some(app) = &self.app {
+            emit_state(app, to);
+        }
+        Ok(())
+    }
+}
+
 pub struct ScreenRecorder {
     state: Arc<Mutex<RecordingState>>,
     is_paused: Arc<AtomicBool>,
     stop_flag: Option<Arc<AtomicBool>>,
-    audio_handle: Option<AudioHandle>,
     last_error: Arc<Mutex<Option<String>>>,
+    /// Active (un-paused) recording time; `None` before the first recording.
+    clock: Arc<Mutex<Option<ActiveClock>>>,
+    app: Option<AppHandle>,
 }
 
 impl Default for ScreenRecorder {
@@ -66,13 +180,34 @@ impl ScreenRecorder {
             state: Arc::new(Mutex::new(RecordingState::Idle)),
             is_paused: Arc::new(AtomicBool::new(false)),
             stop_flag: None,
-            audio_handle: None,
             last_error: Arc::new(Mutex::new(None)),
+            clock: Arc::new(Mutex::new(None)),
+            app: None,
         }
     }
 
     pub fn state(&self) -> RecordingState {
-        self.state.lock().unwrap().clone()
+        *self.state.lock().unwrap()
+    }
+
+    /// Handle for pause/resume that can be used after dropping the
+    /// `RecorderState` lock.
+    pub fn control(&self) -> RecorderControl {
+        RecorderControl {
+            state: Arc::clone(&self.state),
+            is_paused: Arc::clone(&self.is_paused),
+            clock: Arc::clone(&self.clock),
+            app: self.app.clone(),
+        }
+    }
+
+    /// Active (un-paused) time of the current or last recording, in ms.
+    pub fn elapsed_ms(&self) -> u64 {
+        self.clock
+            .lock()
+            .unwrap()
+            .map(|c| c.elapsed().as_millis() as u64)
+            .unwrap_or(0)
     }
 
     /// Take the last error (clears it after reading).
@@ -95,32 +230,44 @@ impl ScreenRecorder {
             return Err(format!("Cannot start: recorder is in {:?} state", current_state));
         }
 
-        // Reset pause flag
+        // Reset per-recording state
         self.is_paused.store(false, Ordering::Relaxed);
+        *self.last_error.lock().unwrap() = None;
+        *self.clock.lock().unwrap() = Some(ActiveClock::new());
+        self.app = Some(app_handle.clone());
 
-        // Start audio capture on a dedicated thread if requested
-        let wants_audio = record_mic || record_system_audio;
-        let mut audio_sys_buf = None;
-        let mut audio_mic_buf = None;
-        let mut audio_sample_rate = 0u32;
-        let mut audio_channels = 0u16;
-        let mut audio_start_instant = None;
-
-        if wants_audio {
-            match start_audio_capture(record_mic, record_system_audio, Arc::clone(&self.is_paused)) {
-                Ok(handle) => {
-                    audio_sys_buf = handle.system_samples();
-                    audio_mic_buf = handle.mic_samples();
-                    audio_sample_rate = handle.sample_rate();
-                    audio_channels = handle.channels();
-                    audio_start_instant = Some(handle.start_instant());
-                    self.audio_handle = Some(handle);
-                }
+        // Start audio capture if requested. Each source streams to its own
+        // temp WAV next to the output; the capture thread owns the handle and
+        // finalizes it after the video encode.
+        let audio: Option<AudioHandle> = if record_mic || record_system_audio {
+            let temp_dir = output_path
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| PathBuf::from("."));
+            if let Err(e) = std::fs::create_dir_all(&temp_dir) {
+                log::error!("Failed to create output dir {:?}: {}", temp_dir, e);
+            }
+            let stem = output_path
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "tapeit".into());
+            match start_audio_capture(
+                record_mic,
+                record_system_audio,
+                Arc::clone(&self.is_paused),
+                &temp_dir,
+                &stem,
+            ) {
+                Ok(handle) => Some(handle),
                 Err(e) => {
                     log::error!("Audio capture failed to start, continuing without audio: {}", e);
+                    None
                 }
             }
-        }
+        } else {
+            None
+        };
+        let has_audio = audio.is_some();
 
         let stop_flag = Arc::new(AtomicBool::new(false));
         self.stop_flag = Some(Arc::clone(&stop_flag));
@@ -128,9 +275,9 @@ impl ScreenRecorder {
         let state = Arc::clone(&self.state);
         let is_paused = Arc::clone(&self.is_paused);
         let last_error = Arc::clone(&self.last_error);
-        let send_app = SendAppHandle(app_handle);
 
-        // Set state to recording
+        // Set state to recording. The event is emitted from the capture
+        // thread so we don't emit while the caller holds RecorderState.
         *state.lock().unwrap() = RecordingState::Recording;
 
         let options = Options {
@@ -149,14 +296,11 @@ impl ScreenRecorder {
         std::thread::Builder::new()
             .name("tapeit-capture".into())
             .spawn(move || {
-                let app_handle = send_app.0;
-
-                // Helper to set error and reset state
-                let set_error = |msg: String| {
-                    log::error!("{}", msg);
-                    *last_error.lock().unwrap() = Some(msg);
-                    *state.lock().unwrap() = RecordingState::Idle;
-                };
+                // Announce the current state (normally Recording; Paused if the
+                // user paused before this thread got scheduled).
+                let initial = *state.lock().unwrap();
+                emit_state(&app_handle, initial);
+                let set_error = |msg: String| fail(&state, &last_error, &app_handle, msg);
 
                 // Dedicated frame-reader thread. `scap::Capturer::get_next_frame`
                 // blocks until the backend delivers a frame, so if it were called
@@ -215,6 +359,7 @@ impl ScreenRecorder {
                     Ok(handle) => handle,
                     Err(e) => {
                         set_error(format!("Failed to spawn reader thread: {}", e));
+                        discard_audio(audio);
                         return;
                     }
                 };
@@ -238,10 +383,18 @@ impl ScreenRecorder {
                 let first_frame = match first_frame {
                     Some(f) => f,
                     None => {
-                        // Stopped before any frame arrived, or the capturer failed
-                        // to build (error already recorded by the reader thread).
-                        stop_flag.store(true, Ordering::Relaxed);
-                        *state.lock().unwrap() = RecordingState::Idle;
+                        // Stopped before any frame arrived, or the reader failed
+                        // (capturer build / first frame rejected / capture ended).
+                        let user_stopped = stop_flag.swap(true, Ordering::Relaxed);
+                        discard_audio(audio);
+                        let reader_error = last_error.lock().unwrap().clone();
+                        match reader_error {
+                            Some(msg) => set_error(msg),
+                            None if !user_stopped => set_error(
+                                "Capture ended before any frame was received".into(),
+                            ),
+                            None => set_state(&state, &app_handle, RecordingState::Idle),
+                        }
                         return;
                     }
                 };
@@ -262,7 +415,6 @@ impl ScreenRecorder {
                 let video_start_instant = pacer.start();
 
                 // Start FFmpeg process for real-time encoding
-                let has_audio = audio_sys_buf.is_some() || audio_mic_buf.is_some();
                 let video_output = if has_audio {
                     // If audio will be muxed later, write video to a temp file
                     output_path.with_extension("tmp.mp4")
@@ -274,8 +426,9 @@ impl ScreenRecorder {
                     match StreamingEncoder::start(&video_output, width, height, fps, format) {
                         Ok(e) => e,
                         Err(e) => {
-                            set_error(format!("Failed to start encoder: {}", e));
                             stop_flag.store(true, Ordering::Relaxed);
+                            discard_audio(audio);
+                            set_error(format!("Failed to start encoder: {}", e));
                             return;
                         }
                     };
@@ -360,126 +513,85 @@ impl ScreenRecorder {
                 drop(frame_rx);
 
                 // Finalize video encoding (closes FFmpeg stdin, waits for exit)
-                *state.lock().unwrap() = RecordingState::Encoding;
+                set_state(&state, &app_handle, RecordingState::Encoding);
                 log::info!("Finalizing encoding to {:?}", output_path);
 
-                match encoder.finish() {
-                    Ok(v) => log::info!(
-                        "Video encoded to {:?}: {} frames, {:.2}s",
-                        v.path,
-                        v.frames,
-                        v.duration.as_secs_f64()
-                    ),
+                let video_duration = match encoder.finish() {
+                    Ok(v) => {
+                        log::info!(
+                            "Video encoded to {:?}: {} frames, {:.2}s",
+                            v.path,
+                            v.frames,
+                            v.duration.as_secs_f64()
+                        );
+                        v.duration
+                    }
                     Err(e) => {
-                        log::error!("Encoding failed: {:?}", e);
-                        *state.lock().unwrap() = RecordingState::Idle;
+                        discard_audio(audio);
+                        set_error(format!("Encoding failed: {}", e));
                         return;
                     }
-                }
+                };
 
-                // Mux audio if we have audio data
-                if has_audio {
-                    std::thread::sleep(std::time::Duration::from_millis(200));
+                // Stop audio now that the video is done (any extra tail is cut
+                // by `-t`), then mux the tracks that captured anything.
+                if let Some(audio) = audio {
+                    let tracks = audio.stop_and_finalize();
+                    let usable: Vec<AudioTrack> = tracks
+                        .iter()
+                        .filter(|t| t.first_sample_at.is_some())
+                        .cloned()
+                        .collect();
 
-                    // Drain separate buffers
-                    let sys_samples = audio_sys_buf
-                        .as_ref()
-                        .map(|b| std::mem::take(&mut *b.lock().unwrap()))
-                        .unwrap_or_default();
-                    let mic_samples = audio_mic_buf
-                        .as_ref()
-                        .map(|b| std::mem::take(&mut *b.lock().unwrap()))
-                        .unwrap_or_default();
-
-                    log::info!(
-                        "Audio buffers - system: {} samples, mic: {} samples",
-                        sys_samples.len(),
-                        mic_samples.len()
-                    );
-
-                    // Calculate how many samples to trim from the start
-                    // (audio capture started before the first video frame)
-                    let trim_secs = audio_start_instant
-                        .map(|a| video_start_instant.duration_since(a).as_secs_f64())
-                        .unwrap_or(0.0);
-                    let trim_samples =
-                        (trim_secs * audio_sample_rate as f64 * audio_channels as f64) as usize;
-                    log::info!(
-                        "Audio/video sync: trimming {:.3}s ({} samples) from audio start",
-                        trim_secs,
-                        trim_samples
-                    );
-
-                    // Mix system + mic audio and trim for sync
-                    let mixed = mix_and_trim(&sys_samples, &mic_samples, trim_samples);
-                    log::info!("Mixed audio: {} samples", mixed.len());
-
-                    if !mixed.is_empty() {
-                        let audio_data = AudioData {
-                            samples: mixed,
-                            sample_rate: audio_sample_rate,
-                            channels: audio_channels,
-                        };
-                        match VideoEncoder::mux_audio(&video_output, &output_path, &audio_data) {
-                            Ok(_) => {
+                    if usable.is_empty() {
+                        save_video_only(&video_output, &output_path);
+                        log::info!("Recording saved to {:?} (no audio captured)", output_path);
+                    } else {
+                        match mux(
+                            &video_output,
+                            &usable,
+                            video_start_instant,
+                            video_duration,
+                            &output_path,
+                        ) {
+                            Ok(()) => {
                                 let _ = std::fs::remove_file(&video_output);
                                 log::info!("Recording saved to {:?}", output_path);
                             }
                             Err(e) => {
-                                // Fall back to video-only: rename temp to final
                                 log::warn!("Audio mux failed ({}), saving video-only", e);
-                                let _ = std::fs::rename(&video_output, &output_path);
+                                save_video_only(&video_output, &output_path);
                             }
                         }
-                    } else {
-                        // No audio samples collected, rename temp to final
-                        let _ = std::fs::rename(&video_output, &output_path);
-                        log::info!("Recording saved to {:?} (no audio)", output_path);
                     }
+                    remove_tracks(&tracks);
                 } else {
                     log::info!("Recording saved to {:?}", output_path);
                 }
 
                 // Emit event to frontend with saved file path
                 let path_str = output_path.to_string_lossy().to_string();
+                // Go Idle first so Record works as soon as the UI sees the save.
+                set_state(&state, &app_handle, RecordingState::Idle);
                 let _ = app_handle.emit("recording-saved", path_str);
-
-                *state.lock().unwrap() = RecordingState::Idle;
             })
             .map_err(|e| format!("Failed to spawn capture thread: {}", e))?;
 
         Ok(())
     }
 
+    /// Signal the capture thread to stop. It finishes the video, then stops
+    /// and finalizes audio and muxes.
     pub fn stop(&mut self) -> Result<(), String> {
-        // Stop audio capture first (signals audio thread to drop streams)
-        if let Some(handle) = self.audio_handle.take() {
-            handle.stop();
-        }
-
         if let Some(flag) = self.stop_flag.take() {
             flag.store(true, Ordering::Relaxed);
+            // Freeze the elapsed clock at the stop moment.
+            if let Some(clock) = self.clock.lock().unwrap().as_mut() {
+                clock.pause();
+            }
             Ok(())
         } else {
             Err("No active recording to stop".into())
         }
-    }
-
-    pub fn pause(&self) -> Result<(), String> {
-        if self.state() != RecordingState::Recording {
-            return Err("Not recording".into());
-        }
-        self.is_paused.store(true, Ordering::Relaxed);
-        *self.state.lock().unwrap() = RecordingState::Paused;
-        Ok(())
-    }
-
-    pub fn resume(&self) -> Result<(), String> {
-        if self.state() != RecordingState::Paused {
-            return Err("Not paused".into());
-        }
-        self.is_paused.store(false, Ordering::Relaxed);
-        *self.state.lock().unwrap() = RecordingState::Recording;
-        Ok(())
     }
 }

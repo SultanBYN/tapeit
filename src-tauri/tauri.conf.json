@@ -35,7 +35,30 @@
       "icons/128x128@2x.png",
       "icons/icon.icns",
       "icons/icon.ico"
-    ]
+    ],
+    "externalBin": [
+      "binaries/ffmpeg"
+    ],
+    "resources": {
+      "licenses/GPL-3.0.txt": "licenses/GPL-3.0.txt",
+      "licenses/FFmpeg-NOTICE.txt": "licenses/FFmpeg-NOTICE.txt"
+    },
+    "macOS": {
+      "minimumSystemVersion": "12.3",
+      "entitlements": "entitlements.plist"
+    },
+    "linux": {
+      "deb": {
+        "depends": [
+          "libwebkit2gtk-4.1-0",
+          "libgtk-3-0",
+          "pipewire",
+          "xdg-desktop-portal",
+          "libpulse0",
+          "libasound2t64 | libasound2"
+        ]
+      }
+    }
   },
   "plugins": {
     "shell": {

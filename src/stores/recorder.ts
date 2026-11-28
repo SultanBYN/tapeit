@@ -18,6 +18,20 @@ export interface RecordingConfig {
 
 export type RecordingStatus = "idle" | "recording" | "paused" | "encoding";
 
+/** Whether an audio source can be recorded; `reason` explains why not. */
+export interface SupportInfo {
+  supported: boolean;
+  reason: string | null;
+}
+
+export interface AudioCapabilities {
+  system: SupportInfo;
+  microphone: SupportInfo;
+}
+
+// Optimistic until the backend answers, so the toggles don't flash disabled.
+const ASSUME_SUPPORTED: SupportInfo = { supported: true, reason: null };
+
 export interface RecorderState {
   status: RecordingStatus;
   sources: CaptureSource[];
@@ -27,8 +41,15 @@ export interface RecorderState {
   recordMicrophone: boolean;
   outputDir: string;
   outputPath: string | null;
+  /** Active (un-paused) recording time in whole seconds, from the backend. */
   duration: number;
   error: string | null;
+  audioCapabilities: AudioCapabilities;
+  /** Path of the most recent screenshot, shown briefly as a banner. */
+  lastScreenshot: string | null;
+  takingScreenshot: boolean;
+  /** Set when FFmpeg can't be run; recording is disabled and a banner shows. */
+  ffmpegError: string | null;
 }
 
 const DEFAULT_STATE: RecorderState = {
@@ -42,37 +63,123 @@ const DEFAULT_STATE: RecorderState = {
   outputPath: null,
   duration: 0,
   error: null,
+  audioCapabilities: { system: ASSUME_SUPPORTED, microphone: ASSUME_SUPPORTED },
+  lastScreenshot: null,
+  takingScreenshot: false,
+  ffmpegError: null,
 };
+
+/** Backend `RecordingState` as carried by the `recording-state` event. */
+type BackendState = "Idle" | "Recording" | "Paused" | "Encoding";
+
+const ELAPSED_POLL_MS = 250;
+const SCREENSHOT_BANNER_MS = 4000;
 
 // --- Singleton store (module-level signals) ---
 
 const [state, setState] = createSignal<RecorderState>({ ...DEFAULT_STATE });
-let timerInterval: ReturnType<typeof setInterval> | null = null;
+let elapsedPoll: ReturnType<typeof setInterval> | null = null;
+let screenshotBannerTimer: ReturnType<typeof setTimeout> | null = null;
 
-// Listen for stop event from overlay or global shortcut
-// Recording is stopped but encoding is still in progress
-listen("recording-stopped", () => {
-  stopTimer();
-  setState((prev) => ({ ...prev, status: "encoding" }));
+// --- Backend events are the single source of truth for `status` ---
+
+listen<{ state: BackendState }>("recording-state", (event) => {
+  const status = event.payload.state.toLowerCase() as RecordingStatus;
+  setState((prev) => ({
+    ...prev,
+    status,
+    // A new recording starts the timer at 0 and clears the last result.
+    ...(status === "recording" && prev.status === "idle"
+      ? { duration: 0, outputPath: null }
+      : {}),
+  }));
+  syncElapsedPoll(status);
 });
 
-// Listen for recording-saved event from backend — encoding is done, ready for new recording
 listen<string>("recording-saved", (event) => {
   setState((prev) => ({ ...prev, status: "idle", outputPath: event.payload }));
+  syncElapsedPoll("idle");
 });
 
-// Listen for pause/resume events from global shortcut
-listen("recording-paused", () => {
-  stopTimer();
-  setState((prev) => ({ ...prev, status: "paused" }));
+listen<{ message: string }>("recording-failed", async (event) => {
+  setState((prev) => ({
+    ...prev,
+    status: "idle",
+    outputPath: null,
+    error: event.payload.message,
+  }));
+  syncElapsedPoll("idle");
+  // The main window cleans up: the overlay may already be gone.
+  try {
+    await invoke("hide_overlay");
+    await invoke("restore_main");
+  } catch (err) {
+    console.error("Failed to restore windows after recording failure:", err);
+  }
 });
 
-listen("recording-resumed", () => {
-  startTimer();
-  setState((prev) => ({ ...prev, status: "recording" }));
+// Ctrl+Shift+R while idle: the backend needs the UI's config to start.
+listen("shortcut-start-requested", () => {
+  if (state().status === "idle") void startRecording();
 });
+
+listen("shortcut-screenshot-requested", () => {
+  void takeScreenshot();
+});
+
+/** Poll `get_elapsed_ms` while recording/paused; stop otherwise. */
+function syncElapsedPoll(status: RecordingStatus) {
+  const active = status === "recording" || status === "paused";
+  if (active && !elapsedPoll) {
+    void pollElapsed();
+    elapsedPoll = setInterval(pollElapsed, ELAPSED_POLL_MS);
+  } else if (!active && elapsedPoll) {
+    clearInterval(elapsedPoll);
+    elapsedPoll = null;
+  }
+}
+
+async function pollElapsed() {
+  try {
+    const ms = await invoke<number>("get_elapsed_ms");
+    const duration = Math.floor(ms / 1000);
+    if (duration !== state().duration) setState((prev) => ({ ...prev, duration }));
+  } catch (err) {
+    console.error("Failed to read elapsed time:", err);
+  }
+}
+
+async function loadAudioCapabilities() {
+  try {
+    const caps = await invoke<AudioCapabilities>("get_audio_capabilities");
+    setState((prev) => ({
+      ...prev,
+      audioCapabilities: caps,
+      // Never send a request for a source the backend can't capture.
+      recordAudio: caps.system.supported && prev.recordAudio,
+      recordMicrophone: caps.microphone.supported && prev.recordMicrophone,
+    }));
+  } catch (err) {
+    console.error("Failed to load audio capabilities:", err);
+  }
+}
+
+/** Called once at startup. Recording needs FFmpeg; screenshots don't. */
+async function checkFfmpeg() {
+  try {
+    const version = await invoke<string>("check_ffmpeg");
+    console.info("FFmpeg:", version);
+    setState((prev) => ({ ...prev, ffmpegError: null }));
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    console.error("FFmpeg check failed:", message);
+    setState((prev) => ({ ...prev, ffmpegError: message }));
+  }
+}
 
 async function loadSources() {
+  // Independent of the source list; don't let one failure block the other.
+  void loadAudioCapabilities();
   try {
     const sources = await invoke<CaptureSource[]>("get_capture_sources");
     const outputDir = (await getDefaultOutputDir()) || "C:\\Users\\Public\\Videos\\Tapeit";
@@ -99,29 +206,21 @@ function setFps(fps: number) {
 }
 
 function setRecordAudio(value: boolean) {
-  setState((prev) => ({ ...prev, recordAudio: value }));
+  setState((prev) => ({
+    ...prev,
+    recordAudio: value && prev.audioCapabilities.system.supported,
+  }));
 }
 
 function setRecordMicrophone(value: boolean) {
-  setState((prev) => ({ ...prev, recordMicrophone: value }));
+  setState((prev) => ({
+    ...prev,
+    recordMicrophone: value && prev.audioCapabilities.microphone.supported,
+  }));
 }
 
 function setOutputDir(dir: string) {
   setState((prev) => ({ ...prev, outputDir: dir }));
-}
-
-function startTimer() {
-  setState((prev) => ({ ...prev, duration: 0 }));
-  timerInterval = setInterval(() => {
-    setState((prev) => ({ ...prev, duration: prev.duration + 1 }));
-  }, 1000);
-}
-
-function stopTimer() {
-  if (timerInterval) {
-    clearInterval(timerInterval);
-    timerInterval = null;
-  }
 }
 
 async function startRecording() {
@@ -130,6 +229,8 @@ async function startRecording() {
     setState((prev) => ({ ...prev, error: "No source selected" }));
     return;
   }
+  // The banner already explains it; also covers Ctrl+Shift+R.
+  if (current.ffmpegError) return;
 
   try {
     setState((prev) => ({ ...prev, error: null }));
@@ -142,27 +243,9 @@ async function startRecording() {
       record_microphone: current.recordMicrophone,
     };
 
-    const outputPath = await invoke<string>("start_recording", { config });
-    setState((prev) => ({
-      ...prev,
-      status: "recording",
-      outputPath,
-    }));
-    startTimer();
-
-    // Poll for backend errors shortly after start (encoder may fail in background thread)
-    setTimeout(async () => {
-      const err = await invoke<string | null>("get_last_error");
-      if (err) {
-        stopTimer();
-        setState((prev) => ({ ...prev, status: "idle", error: err }));
-        try {
-          await invoke("hide_overlay");
-          await invoke("restore_main");
-        } catch { /* overlay may not exist yet */ }
-        return;
-      }
-    }, 1500);
+    // Status follows from the `recording-state` events; background
+    // failures arrive as `recording-failed`.
+    await invoke<string>("start_recording", { config });
 
     // Show overlay and minimize main window
     await invoke("show_overlay");
@@ -176,9 +259,8 @@ async function startRecording() {
 
 async function stopRecording() {
   try {
+    // Status moves to "encoding" and then "idle" via backend events.
     await invoke("stop_recording");
-    stopTimer();
-    setState((prev) => ({ ...prev, status: "idle" }));
 
     // Clean up overlay and restore main window
     await invoke("hide_overlay");
@@ -191,8 +273,6 @@ async function stopRecording() {
 async function pauseRecording() {
   try {
     await invoke("pause_recording");
-    stopTimer();
-    setState((prev) => ({ ...prev, status: "paused" }));
   } catch (err) {
     console.error("Failed to pause recording:", err);
   }
@@ -201,10 +281,38 @@ async function pauseRecording() {
 async function resumeRecording() {
   try {
     await invoke("resume_recording");
-    startTimer();
-    setState((prev) => ({ ...prev, status: "recording" }));
   } catch (err) {
     console.error("Failed to resume recording:", err);
+  }
+}
+
+/** Save a PNG of the selected source. Allowed while idle and while recording. */
+async function takeScreenshot() {
+  const current = state();
+  if (current.takingScreenshot) return;
+  if (!current.selectedSourceId) {
+    setState((prev) => ({ ...prev, error: "No source selected" }));
+    return;
+  }
+
+  setState((prev) => ({ ...prev, takingScreenshot: true, error: null }));
+  try {
+    const path = await invoke<string>("take_screenshot", {
+      sourceId: current.selectedSourceId,
+      outputDir: current.outputDir,
+    });
+    setState((prev) => ({ ...prev, lastScreenshot: path }));
+    if (screenshotBannerTimer) clearTimeout(screenshotBannerTimer);
+    screenshotBannerTimer = setTimeout(() => {
+      setState((prev) => ({ ...prev, lastScreenshot: null }));
+      screenshotBannerTimer = null;
+    }, SCREENSHOT_BANNER_MS);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    console.error("Screenshot failed:", message);
+    setState((prev) => ({ ...prev, error: `Screenshot failed: ${message}` }));
+  } finally {
+    setState((prev) => ({ ...prev, takingScreenshot: false }));
   }
 }
 
@@ -220,6 +328,7 @@ async function toggleRecording() {
 export function useRecorderStore() {
   return {
     state,
+    checkFfmpeg,
     loadSources,
     setSelectedSource,
     setFps,
@@ -231,6 +340,7 @@ export function useRecorderStore() {
     pauseRecording,
     resumeRecording,
     toggleRecording,
+    takeScreenshot,
   };
 }
 

@@ -13,15 +13,18 @@ pub struct CaptureSource {
     pub source_type: SourceType,
 }
 
+pub const PERMISSION_ERROR: &str = "Screen recording permission required. Grant it in System Settings → Privacy & Security → Screen Recording, then restart Tapeit.";
+
 /// Returns all available capture sources (screens + windows) using the `scap` crate.
-pub fn get_available_sources() -> Vec<CaptureSource> {
+/// Errors if screen-capture permission has not been granted (macOS).
+pub fn get_available_sources() -> Result<Vec<CaptureSource>, String> {
     let mut sources = Vec::new();
 
     // Check if we have permission to capture
     if !scap::has_permission() {
         log::warn!("Screen capture permission not granted — requesting...");
         scap::request_permission();
-        return sources;
+        return Err(PERMISSION_ERROR.into());
     }
 
     let targets = scap::get_all_targets();
@@ -45,5 +48,5 @@ pub fn get_available_sources() -> Vec<CaptureSource> {
         }
     }
 
-    sources
+    Ok(sources)
 }

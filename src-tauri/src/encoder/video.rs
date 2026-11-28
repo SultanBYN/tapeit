@@ -1,12 +1,12 @@
-use scap::frame::Frame;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use crate::audio::AudioData;
+use crate::audio::AudioTrack;
 use crate::capture::{PixelFormat, RawFrame};
+use crate::utils::ffmpeg::{ffmpeg_command, ffmpeg_path};
 
 /// Summary of a finished streaming encode.
 #[derive(Debug, Clone)]
@@ -33,7 +33,7 @@ pub struct StreamingEncoder {
 const EVEN_PAD_FILTER: &str = "pad=ceil(iw/2)*2:ceil(ih/2)*2";
 
 impl StreamingEncoder {
-    /// Build the FFmpeg argument list for a rawvideo → H.264 MP4 encode.
+    /// Build the FFmpeg argument list for a rawvideo â†’ H.264 MP4 encode.
     fn ffmpeg_args(
         output_path: &Path,
         width: u32,
@@ -87,18 +87,18 @@ impl StreamingEncoder {
                 .map_err(|e| format!("Failed to create output dir: {}", e))?;
         }
 
-        let mut child = Command::new("ffmpeg")
+        let mut child = ffmpeg_command()
             .args(Self::ffmpeg_args(output_path, width, height, fps, format))
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()
-            .map_err(|e| format!("Failed to spawn ffmpeg: {}. Is ffmpeg installed?", e))?;
+            .map_err(|e| format!("Failed to spawn ffmpeg ({}): {}. Is ffmpeg installed?", ffmpeg_path().display(), e))?;
 
         // Drain stderr on a dedicated thread. FFmpeg writes progress/stats to
         // stderr continuously; if this pipe is left unread its OS buffer fills
         // (~64KB), FFmpeg blocks writing to it and stops reading stdin, which
-        // in turn blocks our frame writes and deadlocks the capture loop — so
+        // in turn blocks our frame writes and deadlocks the capture loop â€” so
         // "stop" would never be observed. Reading it out keeps FFmpeg flowing
         // and preserves the log for error reporting on failure.
         let stderr_thread = child.stderr.take().map(|mut err| {
@@ -173,228 +173,132 @@ impl StreamingEncoder {
     }
 }
 
-/// Encodes captured frames (and optional audio) into an MP4 file using FFmpeg CLI.
-pub struct VideoEncoder;
+/// Sample rate every audio track is resampled to in the output.
+const OUTPUT_SAMPLE_RATE: u32 = 48_000;
 
-impl VideoEncoder {
-    /// Mux a video file with audio data into a final MP4.
-    pub fn mux_audio(
-        video_path: &Path,
-        output_path: &Path,
-        audio: &AudioData,
-    ) -> Result<(), String> {
-        // Write audio to temp WAV
-        let wav_path = output_path.with_extension("tmp.wav");
-        Self::write_wav(&wav_path, &audio.samples, audio.sample_rate, audio.channels)?;
+/// Offsets smaller than this (seconds) are treated as zero.
+const OFFSET_EPSILON: f64 = 0.0005;
 
-        let output = Command::new("ffmpeg")
-            .args([
-                "-y",
-                "-i", video_path.to_str().unwrap_or(""),
-                "-i", wav_path.to_str().unwrap_or(""),
-                "-c:v", "copy",
-                "-c:a", "aac",
-                "-b:a", "128k",
-                "-shortest",
-                output_path.to_str().unwrap_or("output.mp4"),
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .output()
-            .map_err(|e| format!("Failed to run ffmpeg mux: {}", e))?;
-
-        let _ = std::fs::remove_file(&wav_path);
-
-        if output.status.success() {
-            Ok(())
-        } else {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            Err(format!("FFmpeg mux failed: {}", stderr))
-        }
+/// Signed `a - b` in seconds.
+fn signed_secs(a: Instant, b: Instant) -> f64 {
+    if a >= b {
+        (a - b).as_secs_f64()
+    } else {
+        -(b - a).as_secs_f64()
     }
+}
 
-    /// Encode a sequence of captured frames (with optional audio) to an MP4 file.
-    /// Legacy path, unused; removed in Phase 3.
-    #[allow(dead_code)]
-    pub fn encode_frames(
-        frames: &[Frame],
-        output_path: &Path,
-        fps: u32,
-        audio: Option<&AudioData>,
-    ) -> Result<(), String> {
-        if frames.is_empty() {
-            return Err("No frames to encode".into());
-        }
-
-        log::info!(
-            "Encoding {} frames at {} fps to {:?} (audio: {})",
-            frames.len(),
-            fps,
-            output_path,
-            audio.is_some_and(|a| !a.is_empty())
-        );
-
-        Self::encode_with_ffmpeg_cli(frames, output_path, fps, audio)
-    }
-
-    /// MVP encoding: pipe raw frames to ffmpeg CLI, with optional audio from a temp WAV file.
-    fn encode_with_ffmpeg_cli(
-        frames: &[Frame],
-        output_path: &Path,
-        fps: u32,
-        audio: Option<&AudioData>,
-    ) -> Result<(), String> {
-        use std::io::Write;
-        use std::process::{Command, Stdio};
-
-        let (width, height) = Self::get_frame_dimensions(&frames[0])?;
-
-        // Write audio to a temp WAV file if we have audio data
-        let audio_wav_path = if let Some(audio) = audio {
-            if !audio.is_empty() {
-                let wav_path = output_path.with_extension("tmp.wav");
-                Self::write_wav(&wav_path, &audio.samples, audio.sample_rate, audio.channels)?;
-                Some(wav_path)
+/// Build the `-filter_complex` graph for audio inputs `1..=offsets.len()`.
+///
+/// `offsets[i]` is track `i`'s first sample time minus the video start, in
+/// seconds. Positive → the track started late and is delayed; negative → it
+/// started early and the head is trimmed. Every track is resampled to 48 kHz
+/// stereo; several tracks are summed with `amix`. The result is `[aout]`.
+pub fn build_filter(offsets: &[f64]) -> String {
+    let single = offsets.len() == 1;
+    let mut parts: Vec<String> = offsets
+        .iter()
+        .enumerate()
+        .map(|(i, &d)| {
+            let align = if d > OFFSET_EPSILON {
+                format!("adelay=delays={}:all=1,", (d * 1000.0).round() as u64)
+            } else if d < -OFFSET_EPSILON {
+                format!("atrim=start={:.6},asetpts=PTS-STARTPTS,", -d)
             } else {
-                None
-            }
-        } else {
-            None
-        };
+                String::new()
+            };
+            let label = if single { "aout".to_string() } else { format!("a{}", i) };
+            format!(
+                "[{}:a]{}aresample={},aformat=channel_layouts=stereo[{}]",
+                i + 1,
+                align,
+                OUTPUT_SAMPLE_RATE,
+                label
+            )
+        })
+        .collect();
 
-        // Build ffmpeg arguments
-        let mut args: Vec<String> = vec![
-            "-y".into(),
-            "-f".into(), "rawvideo".into(),
-            "-pixel_format".into(), "bgra".into(),
-            "-video_size".into(), format!("{}x{}", width, height),
-            "-framerate".into(), fps.to_string(),
-            "-i".into(), "pipe:0".into(),
-        ];
+    if !single {
+        let inputs: String = (0..offsets.len()).map(|i| format!("[a{}]", i)).collect();
+        parts.push(format!(
+            "{}amix=inputs={}:duration=longest:normalize=0[aout]",
+            inputs,
+            offsets.len()
+        ));
+    }
+    parts.join(";")
+}
 
-        // Add audio input if available
-        if let Some(ref wav_path) = audio_wav_path {
-            args.extend([
-                "-i".into(),
-                wav_path.to_string_lossy().to_string(),
-            ]);
-        }
+/// FFmpeg arguments for [`mux`].
+fn mux_args(video: &Path, tracks: &[AudioTrack], offsets: &[f64], video_duration: Duration, output: &Path) -> Vec<String> {
+    let mut args: Vec<String> = vec!["-hide_banner".into(), "-y".into(), "-i".into(), video.to_string_lossy().into_owned()];
+    for t in tracks {
+        args.push("-i".into());
+        args.push(t.path.to_string_lossy().into_owned());
+    }
+    args.extend([
+        "-filter_complex".into(),
+        build_filter(offsets),
+        "-map".into(),
+        "0:v".into(),
+        "-map".into(),
+        "[aout]".into(),
+        "-c:v".into(),
+        "copy".into(),
+        "-c:a".into(),
+        "aac".into(),
+        "-b:a".into(),
+        "128k".into(),
+        // Audio and video are both cut to exactly the video's length.
+        "-t".into(),
+        format!("{:.3}", video_duration.as_secs_f64()),
+        output.to_string_lossy().into_owned(),
+    ]);
+    args
+}
 
-        // Video codec
-        args.extend([
-            "-c:v".into(), "libx264".into(),
-            "-preset".into(), "ultrafast".into(),
-            "-crf".into(), "23".into(),
-            "-pix_fmt".into(), "yuv420p".into(),
-        ]);
-
-        // Audio codec (if audio input present)
-        if audio_wav_path.is_some() {
-            args.extend([
-                "-c:a".into(), "aac".into(),
-                "-b:a".into(), "128k".into(),
-                // Use shortest stream to avoid audio/video length mismatch
-                "-shortest".into(),
-            ]);
-        }
-
-        args.push(output_path.to_str().unwrap_or("output.mp4").into());
-
-        let args_ref: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-
-        let mut child = Command::new("ffmpeg")
-            .args(&args_ref)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("Failed to spawn ffmpeg: {}. Is ffmpeg installed?", e))?;
-
-        let stdin = child.stdin.as_mut().ok_or("Failed to open ffmpeg stdin")?;
-
-        for frame in frames {
-            if let Some(data) = Self::get_frame_data(frame) {
-                stdin.write_all(data).map_err(|e| format!("Write error: {}", e))?;
-            }
-        }
-
-        drop(child.stdin.take());
-
-        let output = child.wait_with_output().map_err(|e| format!("ffmpeg error: {}", e))?;
-
-        // Clean up temp WAV file
-        if let Some(ref wav_path) = audio_wav_path {
-            let _ = std::fs::remove_file(wav_path);
-        }
-
-        if output.status.success() {
-            Ok(())
-        } else {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            Err(format!("ffmpeg failed: {}", stderr))
-        }
+/// Mux `video` with the given audio tracks into `output`.
+///
+/// Each track is aligned to `video_start` (t = 0 of the video) using its
+/// `first_sample_at`, resampled to 48 kHz stereo and mixed. Tracks with no
+/// samples must be filtered out by the caller.
+pub fn mux(
+    video: &Path,
+    tracks: &[AudioTrack],
+    video_start: Instant,
+    video_duration: Duration,
+    output: &Path,
+) -> Result<(), String> {
+    if tracks.is_empty() {
+        return Err("No audio tracks to mux".into());
+    }
+    let offsets: Vec<f64> = tracks
+        .iter()
+        .map(|t| t.first_sample_at.map_or(0.0, |at| signed_secs(at, video_start)))
+        .collect();
+    for (t, d) in tracks.iter().zip(&offsets) {
+        log::info!(
+            "Mux track {:?}: {} Hz, {} ch, offset {:+.3}s, {} dropped chunks",
+            t.path,
+            t.sample_rate,
+            t.channels,
+            d,
+            t.dropped_chunks
+        );
     }
 
-    /// Write f32 audio samples to a WAV file.
-    fn write_wav(
-        path: &Path,
-        samples: &[f32],
-        sample_rate: u32,
-        channels: u16,
-    ) -> Result<(), String> {
-        use std::io::Write;
+    let out = ffmpeg_command()
+        .args(mux_args(video, tracks, &offsets, video_duration, output))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| format!("Failed to run ffmpeg mux: {}", e))?;
 
-        let bits_per_sample: u16 = 16;
-        let byte_rate = sample_rate * channels as u32 * (bits_per_sample as u32 / 8);
-        let block_align = channels * (bits_per_sample / 8);
-        let data_size = samples.len() as u32 * (bits_per_sample as u32 / 8);
-        let file_size = 36 + data_size;
-
-        let mut file = std::fs::File::create(path)
-            .map_err(|e| format!("Failed to create WAV file: {}", e))?;
-
-        // RIFF header
-        file.write_all(b"RIFF").map_err(|e| e.to_string())?;
-        file.write_all(&file_size.to_le_bytes()).map_err(|e| e.to_string())?;
-        file.write_all(b"WAVE").map_err(|e| e.to_string())?;
-
-        // fmt chunk
-        file.write_all(b"fmt ").map_err(|e| e.to_string())?;
-        file.write_all(&16u32.to_le_bytes()).map_err(|e| e.to_string())?; // chunk size
-        file.write_all(&1u16.to_le_bytes()).map_err(|e| e.to_string())?;  // PCM format
-        file.write_all(&channels.to_le_bytes()).map_err(|e| e.to_string())?;
-        file.write_all(&sample_rate.to_le_bytes()).map_err(|e| e.to_string())?;
-        file.write_all(&byte_rate.to_le_bytes()).map_err(|e| e.to_string())?;
-        file.write_all(&block_align.to_le_bytes()).map_err(|e| e.to_string())?;
-        file.write_all(&bits_per_sample.to_le_bytes()).map_err(|e| e.to_string())?;
-
-        // data chunk
-        file.write_all(b"data").map_err(|e| e.to_string())?;
-        file.write_all(&data_size.to_le_bytes()).map_err(|e| e.to_string())?;
-
-        // Convert f32 samples to i16 and write
-        for &sample in samples {
-            let clamped = sample.clamp(-1.0, 1.0);
-            let i16_sample = (clamped * i16::MAX as f32) as i16;
-            file.write_all(&i16_sample.to_le_bytes()).map_err(|e| e.to_string())?;
-        }
-
-        log::info!("Wrote temp WAV: {} samples, {}Hz, {}ch", samples.len(), sample_rate, channels);
+    if out.status.success() {
         Ok(())
-    }
-
-    fn get_frame_dimensions(frame: &Frame) -> Result<(u32, u32), String> {
-        match frame {
-            Frame::BGRA(bgra_frame) => Ok((bgra_frame.width as u32, bgra_frame.height as u32)),
-            _ => Err("Unexpected frame format (expected BGRA)".into()),
-        }
-    }
-
-    fn get_frame_data(frame: &Frame) -> Option<&[u8]> {
-        match frame {
-            Frame::BGRA(bgra_frame) => Some(&bgra_frame.data),
-            _ => None,
-        }
+    } else {
+        Err(format!("FFmpeg mux failed: {}", String::from_utf8_lossy(&out.stderr)))
     }
 }
 
@@ -419,5 +323,67 @@ mod tests {
         // The filter must come after the input, before the output.
         assert!(pos("-i") < pos("-vf"));
         assert_eq!(args.last().unwrap(), "out.mp4");
+    }
+
+    #[test]
+    fn filter_single_track_zero_offset() {
+        assert_eq!(
+            build_filter(&[0.0]),
+            "[1:a]aresample=48000,aformat=channel_layouts=stereo[aout]"
+        );
+        // Sub-millisecond offsets count as zero.
+        assert_eq!(build_filter(&[0.0002]), build_filter(&[0.0]));
+    }
+
+    #[test]
+    fn filter_single_track_positive_offset_delays() {
+        assert_eq!(
+            build_filter(&[0.25]),
+            "[1:a]adelay=delays=250:all=1,aresample=48000,aformat=channel_layouts=stereo[aout]"
+        );
+    }
+
+    #[test]
+    fn filter_single_track_negative_offset_trims() {
+        assert_eq!(
+            build_filter(&[-0.1234]),
+            "[1:a]atrim=start=0.123400,asetpts=PTS-STARTPTS,aresample=48000,aformat=channel_layouts=stereo[aout]"
+        );
+    }
+
+    #[test]
+    fn filter_two_tracks_mixes() {
+        assert_eq!(
+            build_filter(&[-0.05, 0.02]),
+            "[1:a]atrim=start=0.050000,asetpts=PTS-STARTPTS,aresample=48000,aformat=channel_layouts=stereo[a0];\
+             [2:a]adelay=delays=20:all=1,aresample=48000,aformat=channel_layouts=stereo[a1];\
+             [a0][a1]amix=inputs=2:duration=longest:normalize=0[aout]"
+        );
+    }
+
+    #[test]
+    fn mux_args_cut_to_video_length_without_shortest() {
+        let track = |p: &str| AudioTrack {
+            path: PathBuf::from(p),
+            sample_rate: 44_100,
+            channels: 1,
+            first_sample_at: None,
+            dropped_chunks: 0,
+        };
+        let tracks = [track("a.sys.tmp.wav"), track("a.mic.tmp.wav")];
+        let args = mux_args(
+            Path::new("a.tmp.mp4"),
+            &tracks,
+            &[0.0, 0.0],
+            Duration::from_millis(12_345),
+            Path::new("a.mp4"),
+        );
+        let pos = |flag: &str| args.iter().position(|a| a == flag).unwrap();
+        assert!(!args.iter().any(|a| a == "-shortest"));
+        assert_eq!(args[pos("-t") + 1], "12.345");
+        assert_eq!(args.iter().filter(|a| *a == "-i").count(), 3);
+        assert_eq!(args[pos("-c:v") + 1], "copy");
+        assert!(args.windows(2).any(|w| w[0] == "-map" && w[1] == "[aout]"));
+        assert_eq!(args.last().unwrap(), "a.mp4");
     }
 }

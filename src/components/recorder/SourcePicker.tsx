@@ -1,4 +1,4 @@
-import { Component, For } from "solid-js";
+import { Component, For, Show } from "solid-js";
 import type { CaptureSource } from "../../stores/recorder";
 
 interface SourcePickerProps {
@@ -35,6 +35,15 @@ export const SourcePicker: Component<SourcePickerProps> = (props) => {
           <option disabled>No sources found — grant permission</option>
         )}
       </select>
+
+      {/* Wayland: scap goes through the ScreenCast portal, which lists one entry. */}
+      <Show when={IS_LINUX}>
+        <div class="source-hint">
+          On Wayland, pick the screen or window in the system dialog that opens when recording starts.
+        </div>
+      </Show>
     </div>
   );
 };
+
+const IS_LINUX = navigator.userAgent.includes("Linux") && !navigator.userAgent.includes("Android");
